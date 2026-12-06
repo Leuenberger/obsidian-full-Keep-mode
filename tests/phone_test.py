@@ -81,6 +81,164 @@ def swipe(text, dx, hold=0, dy=2):
         return cm.state.doc.toString().split('---\\n').pop();""")
 
 
+# ----- the screen's edges: nothing wider than the screen, text clear of curved sides -------
+
+WIDE = F + "/Wide.md"
+LONG = "https://www.example.com/blog/a-very-long-path-segment-that-does-not-break/and-more?query=parameters&and=more"
+WORD = "Averyveryverylongwordwithoutanyspacesatallthatcannotbreakanywhereunlessforcedtodoso"
+WIDE_TEXT = "\n".join([
+    "---", f'keep_title: "Title {WORD}"', "tags:", "  - a-very-long-label-name-without-any-spaces-in-it-at-all",
+    "  - second", "  - third", "  - fourth", "---",
+    "Plain line",
+    "A bare link " + LONG,
+    "A link [with text](" + LONG + ") here",
+    "A long word " + WORD,
+    "`inline code " + "a" * 80 + "`",
+    "# Heading " + WORD,
+    "> quote " + LONG,
+    "",
+    "- [ ] item " + LONG,
+    "\tsecond line " + LONG,
+    "\t- [ ] sub-item " + WORD,
+    "- [x] ticked " + LONG,
+    "- bullet " + LONG,
+    "1. numbered " + LONG,
+    "",
+    "![[wide.svg]]",
+    "",
+    "![[Other]]",
+    "",
+    "![[t.base]]",
+    "",
+    "Above the table",
+    "",
+    "| a | table | with | many | columns | that | is | wider | than | a | phone | screen | for | sure |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    "| 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 |",
+    "",
+    "Below the table",
+    "",
+    "```", "code " + "b" * 90, "```",
+    "Last line", "",
+])
+# Where letters are (not spaces: a space at the end of a wrapped line hangs past it unseen).
+GLYPHS = r"""const glyphs = (n, each) => { const t = n.textContent, g = document.createRange();
+    for (let i = 0; i < t.length; i++) { if (/\s/.test(t[i])) continue; g.setStart(n, i); g.setEnd(n, i + 1);
+        for (const q of g.getClientRects()) if (q.width) each(q); } };
+"""
+# The test note's pop-up (never another one) and its blocks, scrolled through (CodeMirror only
+# draws what's near the screen): what reaches past the screen's usable width (things inside a
+# box that scrolls sideways itself, like a table's cells, count as that box), and how close
+# text comes to its sides. The usable width ends at a notch; a phone's scrollbar lies over the
+# page, a computer's takes room: what's left of it is the scroller's clientWidth.
+EDGE_REPORT = PRE + GLYPHS + """const m = [...(app.plugins.plugins['full-keep-mode'].openNotes ?? [])].find(m => m.modalEl.isConnected && m.leaf?.view?.file?.path === __PATH__);
+if (!m) throw new Error('The test note is not open in a pop-up.');
+await wait(800);
+const cm = m.leaf.view.editor.cm, sc = cm.scrollDOM, W = innerWidth;
+const inset = side => parseFloat(getComputedStyle(document.body).getPropertyValue('--safe-area-inset-' + side)) || 0;
+const box = sc.getBoundingClientRect();
+const L = Math.max(box.left, inset('left')), R = Math.min(box.left + sc.clientWidth, W - inset('right'));
+const out = { past: [], textL: Infinity, textR: Infinity, firstText: null, scroll: 0 };
+const scrollsItself = el => { for (let p = el.parentElement; p && p !== sc; p = p.parentElement) { const x = getComputedStyle(p).overflowX; if (x === 'auto' || x === 'scroll' || x === 'hidden') return p; } return null; };
+const check = root => {
+    for (const el of [root, ...root.querySelectorAll('*')]) {
+        const q = el.getBoundingClientRect(); if (!q.width || !q.height) continue;
+        const clip = el === root ? null : scrollsItself(el); const c = clip ? clip.getBoundingClientRect() : q;
+        const left = Math.max(q.left, c.left), right = Math.min(q.right, c.right);
+        if (left < L - 0.5 || right > R + 0.5) out.past.push(String(el.className?.baseVal ?? el.className).split(' ')[0] + ' ' + Math.round(left - L) + '/' + Math.round(R - right));
+    }
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); let n;
+    while ((n = w.nextNode())) {
+        if (!n.textContent.trim() || scrollsItself(n.parentElement) || n.parentElement.closest('.bases-embed')) continue;
+        glyphs(n, q => { out.textL = Math.min(out.textL, q.left - L); out.textR = Math.min(out.textR, R - q.right); });
+    }
+};
+for (let y = 0; y < sc.scrollHeight; y += sc.clientHeight * 0.6) {
+    sc.scrollTop = y; await wait(200);
+    for (const b of cm.contentDOM.children) { const r = b.getBoundingClientRect(); if (r.bottom > box.top && r.top < box.bottom) check(b); }
+    out.scroll = Math.max(out.scroll, sc.scrollWidth - sc.clientWidth);
+}
+sc.scrollTop = 0; await wait(200);
+for (const el of m.modalEl.querySelectorAll('.fkm-title, .fkm-note-footer')) check(el);
+const plain = [...cm.contentDOM.querySelectorAll('.cm-line')].find(l => l.textContent === 'Plain line');
+if (plain) { let first = Infinity; glyphs(plain.firstChild, q => { first = Math.min(first, q.left); }); out.firstText = Math.round(first - L); }
+out.past = [...new Set(out.past)].slice(0, 8); out.textL = Math.round(out.textL); out.textR = Math.round(out.textR);
+return out;"""
+BOARD_REPORT = PRE + GLYPHS + """await wait(600);
+const b = [...app.plugins.plugins['full-keep-mode'].boards].find(b => b.boardEl.isShown());
+const box = b.boardEl.getBoundingClientRect(), L = box.left, R = box.left + b.boardEl.clientWidth;
+let textL = Infinity, textR = Infinity, cardL = Infinity, cardR = Infinity;
+for (const c of b.boardEl.querySelectorAll('.fkm-board-columns .fkm-card')) {
+    const r = c.getBoundingClientRect(); if (r.bottom < 0 || r.top > innerHeight) continue;
+    cardL = Math.min(cardL, r.left - L); cardR = Math.min(cardR, R - r.right);
+    const w = document.createTreeWalker(c, NodeFilter.SHOW_TEXT); let n;
+    while ((n = w.nextNode())) glyphs(n, q => { textL = Math.min(textL, q.left - L); textR = Math.min(textR, R - q.right); });
+}
+return { textL: Math.round(textL), textR: Math.round(textR), cardL: Math.round(cardL), cardR: Math.round(cardR), scroll: b.boardEl.scrollWidth - b.boardEl.clientWidth };"""
+
+
+def size(width, height, inset=0):
+    ob.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=3, mobile=True)
+    js(f"""document.body.style.setProperty('--safe-area-inset-left', '{inset}px');
+        document.body.style.setProperty('--safe-area-inset-right', '{inset}px'); return 1;""")
+    time.sleep(1)
+
+
+def edges():
+    print("The screen's edges (phones whose sides curve, notches turned sideways)")
+    svg = '<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="120"><rect width="2000" height="120" fill="#c33"/></svg>'
+    js(PRE + f"""const F = {json.dumps(F)};
+        if (!app.vault.getAbstractFileByPath(F)) await app.vault.createFolder(F);
+        const put = async (p, t) => {{ const f = app.vault.getAbstractFileByPath(p); if (f) await app.vault.modify(f, t); else await app.vault.create(p, t); }};
+        await put(F + "/wide.svg", {json.dumps(svg)}); await put(F + "/Other.md", {json.dumps("Embedded note " + LONG + chr(10))});
+        await put(F + "/t.base", "views:\\n  - type: table\\n    name: Table\\n"); await put({json.dumps(WIDE)}, {json.dumps(WIDE_TEXT)});
+        document.querySelectorAll(".modal-container").forEach(m => m.remove()); return 1;""")
+    report = EDGE_REPORT.replace("__PATH__", json.dumps(WIDE))
+    widths = [(320, 640), (360, 780), (390, 844), (412, 869), (430, 932)]
+    try:
+        for ios, margin, board_text in [(True, 16, 17), (False, 24, 24)]:
+            phone = "iPhone" if ios else "other phones"
+            js(PRE + f"""[...(app.plugins.plugins['full-keep-mode'].openNotes ?? [])].forEach(m => m.close()); await wait(400); document.querySelectorAll('.modal-container').forEach(m => m.remove()); document.body.toggleClass('fkm-ios', {json.dumps(ios)}); return 1;""")
+            size(300, 600)
+            boards = {w: js(BOARD_REPORT) for w, h in widths if size(w, h) is None}
+            lt.check(f"{phone}: the board fits the screen at every width, cards' text {board_text} px or more from the sides",
+                     all(b["scroll"] <= 0 and b["textL"] >= board_text - 1 and b["textR"] >= board_text - 1 and min(b["cardL"], b["cardR"]) >= 0 for b in boards.values()), boards)
+            js(PRE + f"""await app.plugins.plugins["full-keep-mode"].openNoteOnBoard(app.vault.getAbstractFileByPath({json.dumps(WIDE)})); await wait(2500); return 1;""")
+            notes = {w: js(report) for w, h in widths if size(w, h) is None}
+            lt.check(f"{phone}: links, long words, code, checklists, images, embeds and tables never reach past the screen",
+                     all(not n["past"] and n["scroll"] <= 0 for n in notes.values()), {w: (n["past"], n["scroll"]) for w, n in notes.items()})
+            lt.check(f"{phone}: the note's text starts {margin} px from the edge and keeps {margin} px clear of both sides",
+                     all(n["firstText"] == margin and n["textL"] >= margin - 1 and n["textR"] >= margin - 1 for n in notes.values()),
+                     {w: (n["firstText"], n["textL"], n["textR"]) for w, n in notes.items()})
+        # A sideways swipe next to a table (the widest thing in a note) moves nothing.
+        size(412, 869)
+        p = js(PRE + f"""const m = [...app.plugins.plugins['full-keep-mode'].openNotes].find(m => m.modalEl.isConnected && m.leaf?.view?.file?.path === {json.dumps(WIDE)});
+            const editor = m.leaf.view.editor, cm = editor.cm; const line = editor.getValue().split('\\n').indexOf('Below the table');
+            editor.scrollIntoView({{ from: {{ line, ch: 0 }}, to: {{ line, ch: 0 }} }}, true); await wait(600);
+            const l = [...cm.contentDOM.querySelectorAll('.cm-line')].find(l => l.textContent === 'Below the table'); const r = l.getBoundingClientRect();
+            return {{ x: r.left + 60, y: r.top + r.height / 2, table: !!cm.contentDOM.querySelector('.cm-table-widget') }};""")
+        where = f"""const m = [...app.plugins.plugins['full-keep-mode'].openNotes].find(m => m.modalEl.isConnected && m.leaf?.view?.file?.path === {json.dumps(WIDE)});
+            const cm = m.leaf.view.editor.cm; return [cm.scrollDOM.scrollLeft, m.modalEl.scrollLeft, document.scrollingElement.scrollLeft, Math.round(cm.contentDOM.getBoundingClientRect().left)];"""
+        before = js(where)
+        ob.call("Input.synthesizeScrollGesture", x=p["x"], y=p["y"], xDistance=-200, yDistance=0, gestureSourceType="touch", speed=800)
+        time.sleep(0.6)
+        after = js(where)
+        lt.check("a sideways swipe in a note (with a table drawn) doesn't move the note", p["table"] and before == after, (p, before, after))
+        # Turned sideways, with a notch on either side: everything clear of it.
+        size(844, 390, 47)
+        n = js(report)
+        bars = js("""const m = [...document.querySelectorAll('.fkm-note-modal')].find(m => m.isShown()); const W = innerWidth;
+            return [...m.querySelectorAll('.fkm-back-button, .view-actions > *, .fkm-bottom-button')].filter(e => e.getBoundingClientRect().width)
+                .map(e => { const r = e.getBoundingClientRect(); return Math.round(Math.min(r.left, W - r.right)); });""")
+        lt.check("turned sideways: text, back arrow and buttons stay clear of a notch",
+                 not n["past"] and n["textL"] >= 0 and n["textR"] >= 0 and bars and min(bars) >= 47, (n, bars))
+    finally:
+        js(PRE + """[...(app.plugins.plugins['full-keep-mode'].openNotes ?? [])].forEach(m => m.close()); await wait(400); document.querySelectorAll('.modal-container').forEach(m => m.remove());
+            document.body.style.removeProperty('--safe-area-inset-left'); document.body.style.removeProperty('--safe-area-inset-right');
+            app.plugins.plugins['full-keep-mode'].applyBodyClasses(); return 1;""")
+        size(390, 844)
+
+
 def main():
     phone_layout(True)
     try:
@@ -348,6 +506,8 @@ def main():
         reset()
         js(CM + "const d = cm.state.doc.toString(); cm.dispatch({ selection: { anchor: d.indexOf('Top two'), head: d.indexOf('Top two') + 3 } });")
         lt.check("not while text is selected (moving a selection's handles)", swipe("Top two", 90) == base)
+
+        edges()
     finally:
         js(PRE + f"""document.querySelectorAll('.modal-container').forEach(m => m.remove()); document.documentElement.style.removeProperty('--keyboard-height');
             const f = app.vault.getAbstractFileByPath({json.dumps(F)}); if (f) await app.vault.delete(f, true); return 1;""")

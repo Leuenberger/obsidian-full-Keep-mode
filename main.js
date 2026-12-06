@@ -2032,7 +2032,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		this.app.workspace.iterateAllLeaves(leaf => {
 			if (leaf.view?.fullKeepModeButtons === this) delete leaf.view.fullKeepModeButtons;
 		});
-		document.body.removeClass("fkm-hide-properties", "fkm-keep");
+		document.body.removeClass("fkm-hide-properties", "fkm-keep", "fkm-ios");
 		window.clearTimeout(this.preloadTimer);
 		this.popupPool?.forEach(entry => entry.leaf.detach());
 		this.popupPool = [];
@@ -2433,6 +2433,9 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	applyBodyClasses() {
 		document.body.toggleClass("fkm-hide-properties", this.settings.hideProperties);
 		document.body.addClass("fkm-keep"); // e.g. notices at the bottom on phones, like Keep's
+		// iPhones get Keep's exact side margins: their screens are flat. Other phones get
+		// Obsidian's wider ones, clear of screens that curve at the sides (styles.css).
+		document.body.toggleClass("fkm-ios", obsidian.Platform.isIosApp);
 	}
 
 	// ----- archive --------------------------------------------------------------------------
@@ -4447,7 +4450,9 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 		const phone = obsidian.Platform.isPhone || width < 520;
 		this.boardEl.toggleClass("fkm-narrow", phone);
 		const gap = phone ? 8 : 16;
-		const available = width - (phone ? 16 : 32);
+		// The board's side margins are set in styles.css (wider on phones with curved sides).
+		const style = getComputedStyle(this.boardEl);
+		const available = width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
 		let columns;
 		let cardWidth;
 		if (phone) {

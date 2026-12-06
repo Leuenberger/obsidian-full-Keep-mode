@@ -851,7 +851,9 @@ def main():
             await wait(800);
             await app.fileManager.renameFile(f, FOLDER + '/Meeting 11 59 PM.md'); await wait(1200);
             const tidy = app.metadataCache.getFileCache(f)?.frontmatter?.keep_title;
-            await app.fileManager.renameFile(f, FOLDER + '/Team lunch.md'); await wait(1200);
+            await app.fileManager.renameFile(f, FOLDER + '/Team lunch.md');
+            // The new title is written right away, Obsidian's cache of it can lag in a long run.
+            for (let i = 0; i < 25 && app.metadataCache.getFileCache(f)?.frontmatter?.keep_title !== 'Team lunch'; i++) await wait(200);
             const other = app.metadataCache.getFileCache(f)?.frontmatter?.keep_title;
             await app.vault.trash(f, true);
             return { tidy, other };""")

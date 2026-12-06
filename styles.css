@@ -369,9 +369,21 @@ body.is-phone .fkm-grip svg {
 	height: 28px;
 }
 
-/* Keep's margins: title and text 15 px from the edge, checklists set in further. */
+/* The note's margins. Top and bottom: Keep's 15 px. Sides: on iPhones (flat screens) Keep's,
+   the title and text 16 px from the edge (Keep's app: 15; 16 lets Obsidian's tables, which
+   reach 16 px into the margin, fit the screen). Other phones keep Obsidian's own (24 px):
+   their screens can curve at the sides, and no phone tells an app where. Checklists are
+   set in further. */
 .is-phone .fkm-note-modal {
-	--file-margins: 15px;
+	--file-margins-y: 15px;
+	--file-margins: var(--file-margins-y) var(--file-margins-x);
+	/* Obsidian's embedded Bases reach from edge to edge: across these margins. */
+	--bases-embed-width: calc(100% + var(--file-margins-x) * 2);
+	--bases-embed-transform: translateX(calc(-1 * var(--file-margins-x)));
+}
+
+body.fkm-ios.is-phone .fkm-note-modal {
+	--file-margins-x: 16px;
 }
 
 body.fkm-keep.is-phone .fkm-note-modal .fkm-checkbox {
@@ -785,7 +797,7 @@ body.fkm-keep.is-phone .fkm-new-note-modal .view-header {
 
 /* The pop-up's close button becomes Keep's back arrow, top left. */
 body.fkm-keep.is-phone .modal .fkm-back-button {
-	left: 16px;
+	left: calc(var(--safe-area-inset-left, 0px) + 16px); /* clear of a notch on its side */
 	right: auto;
 }
 
@@ -844,6 +856,12 @@ body.fkm-keep.is-phone .modal .fkm-back-button {
 
 .is-phone .fkm-board {
 	padding: 0 8px 96px;
+}
+
+/* Phones other than iPhones: screens can curve at the sides, so the cards' text is as far
+   from the edge as the notes' (24 px). */
+body.is-phone:not(.fkm-ios) .fkm-board {
+	padding-inline: 14px;
 }
 
 .fkm-board .fkm-take-note {
@@ -1123,7 +1141,8 @@ body.fkm-keep.is-phone .modal .fkm-back-button {
 	max-height: calc(100% - var(--keyboard-height, 0px));
 	align-self: flex-start;
 	border-radius: 0;
-	padding-top: var(--safe-area-inset-top, 0px);
+	/* Clear of the status bar, and (turned sideways) of a notch, like Obsidian's own pop-ups. */
+	padding: var(--safe-area-inset-top, 0px) var(--safe-area-inset-right, 0px) 0 var(--safe-area-inset-left, 0px);
 }
 
 .is-phone .fkm-note-modal .modal-content {
