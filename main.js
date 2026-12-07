@@ -1977,7 +1977,10 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			if (!(file instanceof obsidian.TFile) || file.extension !== "md" || this.renamingForTitle === file.path) return;
 			const oldName = oldPath.split("/").pop().replace(/\.md$/, "");
 			if (oldName === file.basename) return; // only moved to another folder
-			const title = this.frontmatterOf(file)[TITLE_PROPERTY];
+			// Obsidian's cache of the note's properties can still be under the old path while
+			// "rename" runs (sometimes, e.g. after a restart): then read it there.
+			const cache = this.app.metadataCache.getFileCache(file) ?? this.app.metadataCache.getCache(oldPath);
+			const title = cache?.frontmatter?.[TITLE_PROPERTY];
 			const words = text => String(text).normalize("NFC").replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
 			if (typeof title === "string" && words(title) !== words(file.basename)) {
 				void this.app.fileManager.processFrontMatter(file, fm => {

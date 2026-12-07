@@ -76,6 +76,15 @@ def check(name, condition, detail=""):
 PRELUDE = f"""
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const FOLDER = {json.dumps(FOLDER)};
+// A new tab for the test alone. Obsidian's getLeaf('tab') hands back the tab in front when that
+// one is empty: a test closing "its" tab would then close the main area's last tab, and the
+// next getLeaf('tab') fails ("No tab group found").
+const newTab = () => {{
+    const ws = app.workspace, old = new Set();
+    ws.iterateRootLeaves(l => {{ old.add(l); }});
+    const leaf = ws.getLeaf('tab');
+    return old.has(leaf) ? ws.createLeafInParent(leaf.parent, leaf.parent.children.indexOf(leaf) + 1) : leaf;
+}};
 """
 
 
@@ -91,7 +100,7 @@ def open_note(name, content, settings=None):
     for (const l of app.workspace.getLeavesOfType("markdown")) if (l.view.file?.path?.startsWith(FOLDER + "/")) l.detach();
     let f = app.vault.getAbstractFileByPath(path);
     if (f) await app.vault.modify(f, {json.dumps(content)}); else f = await app.vault.create(path, {json.dumps(content)});
-    const leaf = app.workspace.getLeaf("tab");
+    const leaf = newTab();
     await leaf.openFile(f, {{ state: {{ mode: "source", source: false }} }});
     app.workspace.setActiveLeaf(leaf, {{ focus: true }});
     window.__tcLeaf = leaf;
@@ -229,7 +238,7 @@ def open_board(cards):
     const bp = FOLDER + "/board.base";
     let b = app.vault.getAbstractFileByPath(bp);
     if (b) await app.vault.modify(b, {json.dumps(BOARD)}); else b = await app.vault.create(bp, {json.dumps(BOARD)});
-    const leaf = app.workspace.getLeaf("tab");
+    const leaf = newTab();
     await leaf.openFile(b);
     app.workspace.setActiveLeaf(leaf, {{ focus: true }});
     window.__fkmBoard = leaf;
@@ -808,6 +817,8 @@ def main():
         # A note whose name a link can't find (a space at the end, from another importer): a
         # click on a link to it opens it - Obsidian would create a new, empty note instead.
         links = ob.js(PRELUDE + """
+            // The tab in front (the board's): links opened "in place" go there. Put back afterwards.
+            window.__home = app.workspace.getMostRecentLeaf(); window.__homeState = window.__home?.getViewState();
             const mk = async (name, text) => { const path = FOLDER + '/' + name + '.md'; const f = app.vault.getAbstractFileByPath(path);
                 if (f) await app.vault.modify(f, text); else await app.vault.create(path, text); return path; };
             await mk('Spaced note ', 'The real text');
@@ -826,7 +837,7 @@ def main():
             return { opened, extraNotes: after - before, newNote: !!made };""")
         check("a link to a note whose name has a space at its end opens that note, never a new empty one",
               links == {"opened": [f"{FOLDER}/Spaced note .md"] * 3, "extraNotes": 1, "newNote": True}, links)
-        clicked = ob.js(PRELUDE + """const leaf = app.workspace.getLeaf('tab');
+        clicked = ob.js(PRELUDE + """const leaf = newTab();
             await leaf.openFile(app.vault.getAbstractFileByPath(FOLDER + '/Linker.md'), { state: { mode: 'source', source: false } });
             app.workspace.setActiveLeaf(leaf, { focus: true }); await wait(1200); window.__linkerLeaf = leaf;
             const el = [...leaf.view.contentEl.querySelectorAll('.cm-hmd-internal-link')].find(e => e.textContent.includes('Spaced'));
@@ -839,26 +850,51 @@ def main():
             time.sleep(1.2)
         got = ob.js("return { file: app.workspace.getActiveFile()?.path ?? null, notes: app.vault.getMarkdownFiles().length };")
         check("…also clicked in a note", clicked is not None and got == {"file": f"{FOLDER}/Spaced note .md", "notes": before}, (clicked, got, before))
-        # Close those tabs and put another one in front again (as closing a tab does).
-        ob.js("""app.workspace.getLeavesOfType('markdown').filter(l => l.view.file?.path?.includes('Spaced note') || l === window.__linkerLeaf).forEach(l => l.detach());
-            let other = null; app.workspace.iterateRootLeaves(l => { other ??= l; });
-            if (other) app.workspace.setActiveLeaf(other, { focus: false }); return 1;""")
+        # Close the tabs those links opened, and give the tab that was in front what it showed
+        # before, in front again. Never close every tab: Obsidian then has none for a moment
+        # (until a timer of its own, which waits long in a covered window), and the next
+        # getLeaf('tab') fails ("No tab group found").
+        ob.js(PRELUDE + """const home = window.__home, state = window.__homeState;
+            app.workspace.getLeavesOfType('markdown').filter(l => l !== home && (l.view.file?.path?.includes('Spaced note') || l === window.__linkerLeaf)).forEach(l => l.detach());
+            if (home?.parent) {
+                if (home.view?.file?.path !== state?.state?.file || home.view?.getViewType() !== state?.type) await home.setViewState(state);
+                app.workspace.setActiveLeaf(home, { focus: false });
+            }
+            if (!app.workspace.getMostRecentLeaf()) throw new Error('no tab left in the main area');
+            return 1;""")
 
         # Renaming a note with a Keep title: a tidier name (only spaces or characters a name can't
-        # hold differ) keeps the title; a new name (other words) becomes the title.
+        # hold differ) keeps the title; a new name (other words) becomes the title. While "rename"
+        # runs, Obsidian's cache of the note's properties is sometimes still under the old name
+        # (seen after restarts, by chance otherwise): that case is made here on purpose ("late").
         renames = ob.js(PRELUDE + """
-            const f = await app.vault.create(FOLDER + '/Meeting 11 59 PM .md', '---\\nkeep_title: "Meeting 11:59 PM "\\n---\\ntext\\n');
-            await wait(800);
-            await app.fileManager.renameFile(f, FOLDER + '/Meeting 11 59 PM.md'); await wait(1200);
-            const tidy = app.metadataCache.getFileCache(f)?.frontmatter?.keep_title;
-            await app.fileManager.renameFile(f, FOLDER + '/Team lunch.md');
-            // The new title is written right away, Obsidian's cache of it can lag in a long run.
-            for (let i = 0; i < 25 && app.metadataCache.getFileCache(f)?.frontmatter?.keep_title !== 'Team lunch'; i++) await wait(200);
-            const other = app.metadataCache.getFileCache(f)?.frontmatter?.keep_title;
-            await app.vault.trash(f, true);
-            return { tidy, other };""")
-        check("renaming a note to a tidier name keeps its Keep title; a new name becomes the title",
-              renames == {"tidy": "Meeting 11:59 PM ", "other": "Team lunch"}, renames)
+            const mc = app.metadataCache, trigger = app.vault.trigger, out = {};
+            try {
+                for (const late of [false, true]) {
+                    const f = await app.vault.create(FOLDER + '/Meeting 11 59 PM .md', '---\\nkeep_title: "Meeting 11:59 PM "\\n---\\ntext\\n');
+                    await wait(800);
+                    app.vault.trigger = function (name, file, oldPath) {
+                        if (!late || name !== 'rename' || file !== f) return trigger.apply(this, arguments);
+                        const getFileCache = mc.getFileCache, getCache = mc.getCache;
+                        const cached = getFileCache.call(mc, file) ?? getCache.call(mc, oldPath);
+                        mc.getFileCache = function (x) { return x === file ? null : getFileCache.call(this, x); };
+                        mc.getCache = function (path) { return path === oldPath ? cached : getCache.call(this, path); };
+                        try { return trigger.apply(this, arguments); } finally { mc.getFileCache = getFileCache; mc.getCache = getCache; }
+                    };
+                    await app.fileManager.renameFile(f, FOLDER + '/Meeting 11 59 PM.md'); await wait(1200);
+                    const tidy = mc.getFileCache(f)?.frontmatter?.keep_title;
+                    await app.fileManager.renameFile(f, FOLDER + '/Team lunch.md');
+                    for (let i = 0; i < 15 && mc.getFileCache(f)?.frontmatter?.keep_title !== 'Team lunch'; i++) await wait(200);
+                    out[late ? 'late' : 'now'] = { tidy, other: mc.getFileCache(f)?.frontmatter?.keep_title };
+                    app.vault.trigger = trigger;
+                    await app.vault.trash(f, true); await wait(300);
+                }
+            } finally {
+                app.vault.trigger = trigger;
+            }
+            return out;""")
+        check("renaming a note to a tidier name keeps its Keep title; a new name becomes the title (also while Obsidian's cache lags)",
+              renames == {case: {"tidy": "Meeting 11:59 PM ", "other": "Team lunch"} for case in ("now", "late")}, renames)
 
         # Imported notes look exactly like in Keep: Keep's plain text never turns into Markdown
         # (headings, lists, maths, code, tags...), and Keep's own formatting comes along.
@@ -887,7 +923,7 @@ def main():
             p.settings.importedAt = importedBefore; await p.saveSharedSettings(); await wait(800);
             const out = {{}};
             for (const name of ['Tricky', 'Formatted', 'Tricky list']) {{
-                const leaf = app.workspace.getLeaf('tab');
+                const leaf = newTab();
                 await leaf.openFile(app.vault.getAbstractFileByPath(FOLDER + '/looks/' + name + '.md'), {{ state: {{ mode: 'source', source: false }} }});
                 await wait(1200);
                 const cm = leaf.view.editor.cm; cm.contentDOM.blur(); await wait(300);
@@ -1067,7 +1103,7 @@ def main():
 
             # A pop-up stays with its board's tab while another tab is in front.
             ob.js(PRELUDE + """const f = app.vault.getAbstractFileByPath(FOLDER + '/Card A.md');
-                window.__otherTab = app.workspace.getLeaf('tab'); await window.__otherTab.openFile(app.vault.getAbstractFileByPath(FOLDER + '/Card C.md'));
+                window.__otherTab = newTab(); await window.__otherTab.openFile(app.vault.getAbstractFileByPath(FOLDER + '/Card C.md'));
                 app.workspace.setActiveLeaf(window.__fkmBoard, { focus: true }); await wait(600);
                 [...window.__fkmBoard.view.containerEl.querySelectorAll('.fkm-card')].find(c => c.dataset.path.endsWith('/Card B.md')).querySelector('.fkm-card-title').click();
                 await wait(1200);""")
@@ -1088,7 +1124,7 @@ def main():
             ob.js("window.__otherTab.detach();")
             # A reminder's "Open" shows the note over its board.
             opened = ob.js(PRELUDE + """const p = app.plugins.plugins['full-keep-mode'];
-                const note = app.workspace.getLeaf('tab'); await note.openFile(app.vault.getAbstractFileByPath(FOLDER + '/Card C.md'));
+                const note = newTab(); await note.openFile(app.vault.getAbstractFileByPath(FOLDER + '/Card C.md'));
                 app.workspace.setActiveLeaf(note, { focus: true }); await wait(400);
                 const f = app.vault.getAbstractFileByPath(FOLDER + '/Card A.md');
                 p.showReminder(f, moment(), false); await wait(200);
