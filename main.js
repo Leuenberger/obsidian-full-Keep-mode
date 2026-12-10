@@ -293,7 +293,9 @@ const MAX_STYLED_DEPTH = 5; // indent levels with alignment styles (deeper ones 
 // ----- reading checklists -----------------------------------------------------------------
 
 // A checklist item: indentation, bullet, "[ ]" or "[x]" (any mark counts as ticked), text.
-const TASK_RE = /^([ \t]*)([-*+]) \[(.)\](?: (.*))?$/;
+// Obsidian counts "- [ ]" followed by any space as a task (a no-break space, from a
+// phone or a copied text, too): so does the plugin, or such an item was a line of the one above.
+const TASK_RE = /^([ \t]*)([-*+]) \[(.)\](?:\s(.*))?$/;
 // Unindented lines that end a checklist: headings, rules, other lists, quotes, code, tables.
 const HARD_BREAK_RE = /^(?:#{1,6}(?:\s|$)|(?:---|\*\*\*|___)\s*$|[-*+]\s|\d+[.)]\s|>|```|~~~|\|)/;
 const isBlank = text => !text.trim();
@@ -996,7 +998,9 @@ function checklistExtension(plugin) {
 					const spacer = new SpacerWidget(depth);
 					if (!live) continue;
 					if (lead.length) decos.push(Decoration.replace({ widget: spacer }).range(line.from, line.from + lead.length));
-					else decos.push(Decoration.widget({ widget: spacer, side: 1 }).range(line.from));
+					// No indentation to stand in for: in front of the line's start, so the cursor
+					// there is drawn at the text, not left of the checkboxes.
+					else decos.push(Decoration.widget({ widget: spacer, side: -1 }).range(line.from));
 				}
 			});
 			const count = groups.reduce((sum, rows) => sum + rows.filter(row => !row.ghost).length, 0);
@@ -1083,11 +1087,12 @@ function checklistExtension(plugin) {
 		return m ? Math.min(line.from + m[1].length + 6, line.to) : null;
 	};
 	// Where the text of a checklist line starts: after "- [ ] " on an item's line, after
-	// the indentation on an item's extra line (Shift+Enter); null on other lines.
+	// the indentation on an item's extra line (Shift+Enter); null on other lines. An extra
+	// line without indentation (another app's, say) is the item's all the same, as in
+	// findBlocks and Markdown: everything here must read the lines the same way.
 	const textStart = (doc, line) => {
 		const end = prefixEnd(line);
 		if (end !== null) return end;
-		if (!isIndented(line.text)) return null;
 		const block = findBlock(doc, line.number, indentUnit(app));
 		if (!block || block.items.some(item => item.line === line.number)) return null;
 		return line.from + line.text.match(/^[ \t]*/)[0].length;
@@ -1146,6 +1151,109 @@ function checklistExtension(plugin) {
 		});
 		if (count !== 1 || !moved) return tr;
 		return { changes: moved, selection: EditorSelection.cursor(moved.from + moved.insert.length), userEvent: "input.type" };
+	});
+
+	// Enter in a checklist always works like Keep's - Obsidian's list rules (an empty
+	// item moves out a level, then ends the list) never apply here:
+	//  - at the end of an item: a new item at its level; if it has sub-items, a new
+	//    first sub-item (a new item there would take the sub-items over)
+	//  - on an empty item: another empty item
+	//  - in the middle of the text: the item splits in two
+	//  - at the start of the text: a new empty item above
+	//  - at the start of one of its further lines (Shift+Enter's): the item splits there,
+	//    that line starts the new item, and no empty line stays behind
+	// The change to make, or null where Obsidian's own Enter applies.
+	const enterChange = state => {
+		if (state.selection.ranges.length > 1 || !livePreview(state) || !enabledFor(state)) return null;
+		const unit = indentUnit(app);
+		const doc = state.doc;
+		const sel = state.selection.main;
+		const lineNo = doc.lineAt(sel.from).number;
+		const block = findBlock(doc, lineNo, unit);
+		const index = block ? block.items.findIndex(i => i.line <= lineNo && lineNo <= i.line + i.extra.length) : -1;
+		if (index < 0) return null;
+		const item = block.items[index];
+		const head = doc.line(item.line);
+		const start = textStart(doc, head) ?? head.to;
+		const last = doc.line(item.line + item.extra.length);
+		const bullet = parseTask(head.text, unit)?.bullet ?? "-";
+		const pad = depth => (unit.useTab ? "\t".repeat(depth) : " ".repeat(unit.tabSize * depth));
+		const change = (changes, anchor) => ({ changes, selection: { anchor }, userEvent: "input", scrollIntoView: true });
+		if (sel.empty && lineNo === item.line && sel.from <= start && item.text.trim()) {
+			const insert = `${pad(item.depth)}${bullet} [ ] \n`;
+			return change({ from: head.from, insert }, sel.from + insert.length);
+		}
+		const lineStart = lineNo > item.line ? textStart(doc, doc.line(lineNo)) : null;
+		if (lineStart !== null && sel.from <= lineStart) {
+			const prev = doc.line(lineNo - 1);
+			const insert = `\n${pad(item.depth)}${bullet} [${item.mark}] `;
+			return change({ from: prev.to, to: Math.max(lineStart, sel.to), insert }, prev.to + insert.length);
+		}
+		const from = Math.max(sel.from, start);
+		const atEnd = sel.to >= last.to;
+		const next = block.items[index + 1];
+		const subEnd = descendantsEnd(block.items, index);
+		if (atEnd && subEnd > index + 1) {
+			// All its sub-items are in the ticked section: the list looks flat here, so
+			// a new item at its level, after them.
+			const hidden = tickedLayout(block.items, settings()).hidden;
+			let allHidden = true;
+			for (let k = index + 1; k < subEnd; k++) if (!hidden.has(k)) allHidden = false;
+			if (allHidden) {
+				const lastSub = block.items[subEnd - 1];
+				const at = doc.line(lastSub.line + lastSub.extra.length).to;
+				const changes = state.changes([
+					{ from, to: Math.max(from, sel.to) },
+					{ from: at, insert: `\n${pad(item.depth)}${bullet} [ ] ` },
+				]);
+				return change(changes, changes.mapPos(at, 1));
+			}
+		}
+		const depth = atEnd && next && next.depth > item.depth ? item.depth + 1 : item.depth;
+		const mark = atEnd ? " " : item.mark; // the second half of a ticked item stays ticked
+		const insert = `\n${pad(depth)}${bullet} [${mark}] `;
+		return change({ from, to: Math.max(from, sel.to), insert }, from + insert.length);
+	};
+
+	// Line breaks that don't come as the Enter key follow the same rules: an iPhone's Return
+	// doesn't always (CodeMirror lets it through as typed text, e.g. right after an
+	// autocorrection), nor do dictation, input methods or dropped text. A line break at
+	// the end of what's typed works like Enter; other lines that come into an item become
+	// lines of the item, lined up with its text. Never a line without indentation there:
+	// nothing lined it up, and typed empty it ended the list (its ticked items then showed
+	// in between).
+	const keepLineBreaks = EditorState.transactionFilter.of(tr => {
+		if (!tr.docChanged || !tr.isUserEvent("input") || !livePreview(tr.startState) || !enabledFor(tr.startState)) return tr;
+		const parts = [];
+		tr.changes.iterChanges((fromA, toA, fromB, toB, inserted) => parts.push({ fromA, toA, fromB, toB, text: inserted.toString() }));
+		if (!parts.some(part => part.text.includes("\n"))) return tr;
+		const unit = indentUnit(app);
+		const doc = tr.newDoc;
+		// A line the break made that is neither an item nor indented.
+		const bare = text => !parseTask(text, unit) && !isIndented(text);
+		const one = parts[0];
+		if (parts.length === 1 && one.text.endsWith("\n") && !one.text.slice(0, -1).includes("\n") && !parseTask(doc.lineAt(one.toB).text, unit)) {
+			const typed = { changes: { from: one.fromA, to: one.toA, insert: one.text.slice(0, -1) }, selection: { anchor: one.fromA + one.text.length - 1 } };
+			const enter = enterChange(tr.startState.update({ ...typed, filter: false }).state);
+			if (enter) return [{ ...typed, userEvent: tr.annotation(Transaction.userEvent) }, { ...enter, sequential: true }];
+		}
+		const before = tr.startState.doc;
+		const blocks = findBlocks(before, unit);
+		const indents = [];
+		for (const part of parts) {
+			if (!part.text.includes("\n")) continue;
+			const n = before.lineAt(part.fromA).number;
+			const block = blocks.find(b => b.fromLine <= n && n <= b.toLine);
+			const item = block ? [...block.items].reverse().find(i => i.line <= n) : null;
+			if (!item) continue;
+			const indent = unit.useTab ? "\t".repeat(item.depth + 1) : " ".repeat(unit.tabSize * (item.depth + 1));
+			for (let k = doc.lineAt(part.fromB).number + 1; k <= doc.lineAt(part.toB).number; k++) {
+				const line = doc.line(k);
+				if (bare(line.text)) indents.push({ from: line.from, insert: indent });
+			}
+		}
+		if (!indents.length) return tr;
+		return [tr, { changes: indents, sequential: true }];
 	});
 
 	// Keep-style keys in checklists:
@@ -1234,62 +1342,11 @@ function checklistExtension(plugin) {
 			},
 		},
 		{
-			// Enter in a checklist always works like Keep's - Obsidian's list rules (an empty
-			// item moves out a level, then ends the list) never apply here:
-			//  - at the end of an item: a new item at its level; if it has sub-items, a new
-			//    first sub-item (a new item there would take the sub-items over)
-			//  - on an empty item: another empty item
-			//  - in the middle of the text: the item splits in two
-			//  - at the start of the text: a new empty item above
 			key: "Enter",
 			run: view => {
-				const { state } = view;
-				if (state.selection.ranges.length > 1 || !livePreview(state) || !enabledFor(state)) return false;
-				const unit = indentUnit(app);
-				const doc = state.doc;
-				const sel = state.selection.main;
-				const lineNo = doc.lineAt(sel.from).number;
-				const block = findBlock(doc, lineNo, unit);
-				const index = block ? block.items.findIndex(i => i.line <= lineNo && lineNo <= i.line + i.extra.length) : -1;
-				if (index < 0) return false;
-				const item = block.items[index];
-				const head = doc.line(item.line);
-				const start = textStart(doc, head) ?? head.to;
-				const last = doc.line(item.line + item.extra.length);
-				const bullet = parseTask(head.text, unit)?.bullet ?? "-";
-				const pad = depth => (unit.useTab ? "	".repeat(depth) : " ".repeat(unit.tabSize * depth));
-				if (sel.empty && lineNo === item.line && sel.from <= start && item.text.trim()) {
-					const insert = `${pad(item.depth)}${bullet} [ ] 
-`;
-					view.dispatch({ changes: { from: head.from, insert }, selection: { anchor: sel.from + insert.length }, userEvent: "input", scrollIntoView: true });
-					return true;
-				}
-				const from = Math.max(sel.from, start);
-				const atEnd = sel.to >= last.to;
-				const next = block.items[index + 1];
-				const subEnd = descendantsEnd(block.items, index);
-				if (atEnd && subEnd > index + 1) {
-					// All its sub-items are in the ticked section: the list looks flat here, so
-					// a new item at its level, after them.
-					const hidden = tickedLayout(block.items, settings()).hidden;
-					let allHidden = true;
-					for (let k = index + 1; k < subEnd; k++) if (!hidden.has(k)) allHidden = false;
-					if (allHidden) {
-						const lastSub = block.items[subEnd - 1];
-						const at = doc.line(lastSub.line + lastSub.extra.length).to;
-						const changes = state.changes([
-							{ from, to: Math.max(from, sel.to) },
-							{ from: at, insert: `\n${pad(item.depth)}${bullet} [ ] ` },
-						]);
-						view.dispatch({ changes, selection: { anchor: changes.mapPos(at, 1) }, userEvent: "input", scrollIntoView: true });
-						return true;
-					}
-				}
-				const depth = atEnd && next && next.depth > item.depth ? item.depth + 1 : item.depth;
-				const mark = atEnd ? " " : item.mark; // the second half of a ticked item stays ticked
-				const insert = `
-${pad(depth)}${bullet} [${mark}] `;
-				view.dispatch({ changes: { from, to: Math.max(from, sel.to), insert }, selection: { anchor: from + insert.length }, userEvent: "input", scrollIntoView: true });
+				const change = enterChange(view.state);
+				if (!change) return false;
+				view.dispatch(change);
 				return true;
 			},
 		},
@@ -1741,7 +1798,7 @@ ${pad(depth)}${bullet} [${mark}] `;
 		}
 	});
 
-	return [decorations, currentItem, notePlaceholder, keepPropertiesClosed, keepCursorOut, keepPrefixWhole, selectAllInItem, tapToItem, keepKeys, keepPaste, onTick, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
+	return [decorations, currentItem, notePlaceholder, keepPropertiesClosed, keepCursorOut, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, onTick, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
 }
 
 // ----- settings tab -------------------------------------------------------------------------

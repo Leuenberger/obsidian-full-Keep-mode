@@ -555,6 +555,49 @@ def main():
         got = enters("- [ ] A\n- [ ] Banana\n", "Banana", 1, at_start=True)
         check("Enter at the start of an item's text: a new empty item above", got == "- [ ] A\n- [ ] \n- [ ] XBanana\n", repr(got))
 
+        # An item's further line without indentation (another app's, or from a line break that
+        # wasn't the Enter key): Markdown counts it to the item, and so does everything here.
+        got = enters("- [ ] Thu\n\t- [ ] Sign up\nSecond line\n\t- [ ] Check\n", "Second line", 1, at_start=True)
+        check("Enter at the start of an item's further line splits the item there: one list, no empty line left (line without indentation)",
+              got == "- [ ] Thu\n\t- [ ] Sign up\n\t- [ ] XSecond line\n\t- [ ] Check\n", repr(got))
+        got = enters("- [ ] Thu\n\t- [ ] Sign up\n\t\tSecond line\n\t- [ ] Check\n", "Second line", 1, at_start=True)
+        check("…and with indentation (Shift+Enter's line)", got == "- [ ] Thu\n\t- [ ] Sign up\n\t- [ ] XSecond line\n\t- [ ] Check\n", repr(got))
+        open_note("unindented line", "- [ ] Thu\n\t- [ ] Sign up\nSecond line\n\t- [ ] Check\n")
+        ob.js(PRELUDE + "const cm = window.__tcLeaf.view.editor.cm; cm.focus(); cm.dispatch({ selection: { anchor: cm.state.doc.line(2).to } }); await wait(200);")
+        key("ArrowRight", 39)
+        # Where the browser draws the cursor: at the left edge of what comes right after it.
+        caret = ob.js(r"""const sel = getSelection(); const n = sel.anchorNode, o = sel.anchorOffset;
+            const left = x => Math.round(x.getBoundingClientRect().left);
+            const range = (t, i) => { const r = document.createRange(); r.setStart(t, i); r.setEnd(t, Math.min(i + 1, t.length)); return r; };
+            const after = n.nodeType === 3 ? null : n.childNodes[o];
+            const at = n.nodeType === 3 ? left(range(n, o)) : after ? left(after.nodeType === 3 ? range(after, 0) : after) : null;
+            const line = [...window.__tcLeaf.view.editor.cm.contentDOM.querySelectorAll('.cm-line')].find(l => l.textContent.includes('Second line'));
+            const w = document.createTreeWalker(line, NodeFilter.SHOW_TEXT); let t; while ((t = w.nextNode()) && !t.textContent.includes('Second'));
+            return { caret: at, text: left(range(t, t.textContent.indexOf('Second'))) };""")
+        check("…Right at the item's end puts the cursor at that line's text, never left of the checkboxes",
+              caret["caret"] is not None and abs(caret["caret"] - caret["text"]) <= 1, caret)
+        # Line breaks that aren't the Enter key (the phone keyboard's Return right after an
+        # autocorrection, dictation): CodeMirror hands them on as typed text.
+        def typed_break(note, insert, at):
+            open_note(f"typed break {next(enter_notes)}", note)
+            ob.js(PRELUDE + f"""const cm = window.__tcLeaf.view.editor.cm; cm.focus(); const i = cm.state.doc.toString().indexOf({json.dumps(at)}) + {len(at)};
+                cm.dispatch({{ selection: {{ anchor: i }} }}); await wait(200);
+                cm.dispatch({{ changes: {{ from: i, insert: {json.dumps(insert)} }}, selection: {{ anchor: i + {len(insert)} }}, userEvent: 'input.type' }}); await wait(300);""")
+            ob.call("Input.insertText", text="X")
+            time.sleep(0.3)
+            return text()
+        got = typed_break("- [ ] Thu\n\t- [ ] Sign up\n\t- [ ] Check\n", "\n", "Sign up")
+        check("a line break that isn't the Enter key (phone keyboard, dictation) works like Enter: never a line without indentation",
+              got == "- [ ] Thu\n\t- [ ] Sign up\n\t- [ ] X\n\t- [ ] Check\n", repr(got))
+        got = typed_break("- [ ] Thu\n\t- [ ] Sign up now\n\t- [ ] Check\n", "\n", "Sign up")
+        check("…also in the middle of the text (the item splits)", got == "- [ ] Thu\n\t- [ ] Sign up\n\t- [ ] X now\n\t- [ ] Check\n", repr(got))
+        got = typed_break("- [ ] Thu\n\t- [ ] Sign up\n\t- [ ] Check\n", "\nmore text", "Sign up")
+        check("…text with line breaks coming into an item: its lines are the item's, lined up with its text",
+              got == "- [ ] Thu\n\t- [ ] Sign up\n\t\tmore textX\n\t- [ ] Check\n", repr(got))
+        open_note("no-break space", "- [ ] A\n- [ ] B\n- [ ] C\n")
+        n = ob.js("return window.__tcLeaf.view.editor.cm.contentDOM.querySelectorAll('.cm-line.fkm-item').length;")
+        check("an item with a no-break space after its checkbox is an item (Obsidian draws it as one)", n == 3, n)
+
         # Keep's x: on the item being edited, deletes it with its sub-items; Undo brings it back.
         open_note("delete x", "- [ ] A\n- [ ] B\n\t- [ ] B1\n\t\tmore of B1\n- [ ] C\n")
         x = ob.js(PRELUDE + """const cm = window.__tcLeaf.view.editor.cm; cm.focus();
