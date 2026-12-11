@@ -4297,8 +4297,10 @@ class NoteModal extends obsidian.Modal {
 }
 
 // What a card shows of a note: its first image, the text lines and unticked items
-// (ticked ones are only counted, like on Keep's cards), with Markdown cleaned up.
-function cardPreview(text, unit) {
+// (ticked ones are only counted, like on Keep's cards), with Markdown cleaned up. What
+// counts as ticked is up to tickedLayout, as in the open note: everything in its "ticked
+// items" section, so also an unticked item under a ticked one.
+function cardPreview(text, unit, settings) {
 	const front = text.match(/^---\n[\s\S]*?\n---\n/)?.[0] ?? "";
 	const lines = text.slice(front.length).split("\n");
 	const image = /!\[\[([^\]|#]+)[^\]]*\]\]|!\[[^\]]*\]\(([^)\s]+)[^)]*\)/.exec(text.slice(front.length));
@@ -4315,11 +4317,12 @@ function cardPreview(text, unit) {
 		.replace(/\\([!-/:-@[-`{-~])/g, "$1");
 	// Checklist items with their own lines (Shift+Enter), as the note has them.
 	const doc = { lines: lines.length, line: n => ({ text: lines[n - 1] }) };
-	const itemAt = new Map(); // line index -> item
+	const itemAt = new Map(); // line index -> its item, and whether it counts as ticked
 	const itemLines = new Set(); // line indexes of items' own further lines
 	for (const block of findBlocks(doc, unit)) {
-		for (const item of block.items) {
-			itemAt.set(item.line - 1, item);
+		const { hidden } = tickedLayout(block.items, settings);
+		for (const [i, item] of block.items.entries()) {
+			itemAt.set(item.line - 1, { item, ticked: item.checked || hidden.has(i) });
 			for (let k = 1; k <= item.extra.length; k++) itemLines.add(item.line - 1 + k);
 		}
 	}
@@ -4327,9 +4330,10 @@ function cardPreview(text, unit) {
 	let ticked = 0;
 	lines.forEach((line, index) => {
 		if (itemLines.has(index)) return;
-		const item = itemAt.get(index);
-		if (item) {
-			if (item.checked) ticked++;
+		const found = itemAt.get(index);
+		if (found) {
+			const { item } = found;
+			if (found.ticked) ticked++;
 			else {
 				const text = [item.text, ...item.extra.map(l => l.trim())].map(clean).join("\n").trimEnd();
 				items.push({ task: true, depth: item.depth, text, line: index });
@@ -4361,7 +4365,7 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 		if (plugin.settings.takeANote) containerEl.appendChild(plugin.takeNoteBar());
 		this.sectionsEl = containerEl.createDiv({ cls: "fkm-board-sections" });
 		this.measureEl = containerEl.createDiv({ cls: "fkm-board-measure" });
-		this.previews = new Map(); // path -> { mtime, preview }
+		this.previews = new Map(); // path -> { made (from which version, with which settings), preview }
 		this.renderToken = 0;
 		this.width = 0;
 		this.renderSoon = obsidian.debounce(() => void this.render(), 60, true);
@@ -4455,10 +4459,12 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 	}
 
 	async preview(file) {
+		const { settings } = this.plugin;
+		const made = `${file.stat.mtime} ${settings.sinkTicked} ${settings.ghostParents}`;
 		const known = this.previews.get(file.path);
-		if (known && known.mtime === file.stat.mtime) return known.preview;
-		const preview = cardPreview(await this.plugin.app.vault.cachedRead(file), indentUnit(this.app));
-		this.previews.set(file.path, { mtime: file.stat.mtime, preview });
+		if (known && known.made === made) return known.preview;
+		const preview = cardPreview(await this.plugin.app.vault.cachedRead(file), indentUnit(this.app), settings);
+		this.previews.set(file.path, { made, preview });
 		return preview;
 	}
 

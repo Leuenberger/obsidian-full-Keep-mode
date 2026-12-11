@@ -1132,6 +1132,22 @@ def main():
                 await app.vault.modify(f, before); await wait(1200); return out;""")
             check("an item's own lines (Shift+Enter) show with it on its card, like in the note",
                   multi == {"items": ["Milk", "Bread\nbrown, sliced"], "text": [], "ticked": "+ 2 ticked items"}, multi)
+            # The card and the note it opens list the same items, and count the same ticked ones
+            # (2.5.32's didn't: an unticked item under a ticked one was on the card only).
+            same = ob.js(PRELUDE + """const p = app.plugins.plugins['full-keep-mode'];
+                const f = app.vault.getAbstractFileByPath(FOLDER + '/Card A.md'); const before = await app.vault.read(f);
+                await app.vault.modify(f, '- [x] Done\\n\\t- [ ]\\u00a0open under done\\n\\t- [x] done too\\n- [ ] Open\\n\\t- [ ] Sub\\nloose line\\n\\t- [x] Sub done\\n- [ ] Last\\n'); await wait(1500);
+                const c = [...window.__fkmBoard.view.containerEl.querySelectorAll('.fkm-card')].find(c => c.dataset.path === f.path);
+                const card = { items: [...c.querySelectorAll('.fkm-card-item-text')].map(e => e.textContent.split('\\n')[0]), ticked: c.querySelector('.fkm-card-ticked')?.textContent.replace('+ ', '') };
+                c.click(); await wait(1800);
+                const m = [...p.openNotes].find(m => m.leaf?.view?.file?.path === f.path);
+                const el = m?.leaf.view.editor.cm.contentDOM;
+                const note = el && { items: [...el.querySelectorAll('.cm-line.fkm-item')].map(l => l.innerText.trim()), ticked: el.querySelector('.fkm-ticked-label')?.textContent };
+                m?.close(); await wait(600);
+                await app.vault.modify(f, before); await wait(1200);
+                return { card, note };""")
+            check("a card and the note it opens list the same items (also an unticked one under a ticked one)",
+                  same["card"] == same["note"] == {"items": ["Open", "Sub", "Last"], "ticked": "4 ticked items"}, same)
             ob.js(PRELUDE + """const c = [...document.querySelectorAll('.fkm-card')].find(c => c.dataset.path.endsWith('/Card A.md'));
                 c.querySelector('.fkm-card-check').click(); await wait(1500);""")
             ticked = ob.js(PRELUDE + "return await app.vault.read(app.vault.getAbstractFileByPath(FOLDER + '/Card A.md'));")

@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: The tag must match manifest.json
         run: test "$(jq -r .version manifest.json)" = "$GITHUB_REF_NAME"
+      - name: Every note must read the same on its card and when open
+        run: node tests/lists.js
       - name: Attest where the files come from
         uses: actions/attest-build-provenance@v2
         with:
