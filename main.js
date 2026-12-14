@@ -25,7 +25,7 @@
 
 const obsidian = require("obsidian");
 const { EditorView, Decoration, WidgetType, ViewPlugin, keymap } = require("@codemirror/view");
-const { EditorState, EditorSelection, StateField, StateEffect, Annotation, Prec, Transaction } = require("@codemirror/state");
+const { EditorState, EditorSelection, ChangeSet, StateField, StateEffect, Annotation, Prec, Transaction } = require("@codemirror/state");
 
 const DEFAULT_SETTINGS = {
 	sinkTicked: true, // move ticked items below the divider
@@ -296,8 +296,8 @@ const MAX_STYLED_DEPTH = 5; // indent levels with alignment styles (deeper ones 
 // Obsidian counts "- [ ]" followed by any space as a task (a no-break space, from a
 // phone or a copied text, too): so does the plugin, or such an item was a line of the one above.
 const TASK_RE = /^([ \t]*)([-*+]) \[(.)\](?:\s(.*))?$/;
-// Unindented lines that end a checklist: headings, rules, other lists, quotes, code, tables.
-const HARD_BREAK_RE = /^(?:#{1,6}(?:\s|$)|(?:---|\*\*\*|___)\s*$|[-*+]\s|\d+[.)]\s|>|```|~~~|\|)/;
+// Unindented lines that end a checklist: headings, tags, rules, other lists, quotes, code, tables.
+const HARD_BREAK_RE = /^(?:#|(?:---|\*\*\*|___)\s*$|[-*+](?:\s|$)|\d+[.)]\s|>|```|~~~|\|)/;
 const isBlank = text => !text.trim();
 const isIndented = text => /^[ \t]/.test(text);
 
@@ -394,6 +394,12 @@ function descendantsEnd(items, index) {
 
 const baseDepth = items => Math.min(...items.map(item => item.depth));
 
+// The last line of an item with everything under it.
+function lastLineOf(block, item) {
+	const end = descendantsEnd(block.items, block.items.indexOf(item));
+	return end < block.items.length ? block.items[end].line - 1 : block.toLine;
+}
+
 // ----- writing checklists -----------------------------------------------------------------
 
 function renderItem(item, unit) {
@@ -483,29 +489,113 @@ function hiddenLines(block, settings) {
 	return lines;
 }
 
+// Deleting what's selected (typing over it, Enter, a paste, Cut) takes away what's seen:
+// ticked items in between, out of sight in the ticked section, stay. What deleting
+// `from`-`to` comes to then (null: it touches none): where it starts and ends as seen -
+// never inside them (out of sight, a selection can only start or end at their edge) - and
+// the items it would take along, to be kept ({ item, from, to }, in note order).
+function keptTicked(doc, from, to, unit, settings) {
+	if (!settings.sinkTicked || from >= to) return null;
+	const hidden = [];
+	for (const block of findBlocks(doc, unit)) {
+		const set = tickedLayout(block.items, settings).hidden;
+		block.items.forEach((item, i) => {
+			if (!set.has(i)) return;
+			const last = i + 1 < block.items.length ? block.items[i + 1].line - 1 : block.toLine;
+			const range = { item, from: doc.line(item.line).from, to: doc.line(last).to };
+			const prev = hidden[hidden.length - 1];
+			range.run = prev && prev.to + 1 === range.from ? prev.run : { from: range.from };
+			range.run.to = range.to;
+			hidden.push(range);
+		});
+	}
+	if (!hidden.some(h => from <= h.to && to >= h.from)) return null;
+	const runAt = pos => hidden.find(h => h.run.from <= pos && pos <= h.run.to)?.run;
+	const start = runAt(from);
+	const end = runAt(to);
+	if (start) from = Math.min(start.to + 1, doc.length);
+	if (end) to = Math.max(end.from - 1, 0);
+	return { from, to, kept: hidden.filter(h => from < h.from && h.to < to) };
+}
+
+// Where ticked items kept that way go: after the list item the deleting ended in, with
+// everything under it, at their levels (no deeper than one under the item above, nor
+// taking the items below in under them). The change to make, in `doc` (where the deleting
+// is done, `pos`: where it ended).
+function placeTicked(doc, pos, kept, unit) {
+	const line = doc.lineAt(pos);
+	const blocks = findBlocks(doc, unit);
+	const block = blocks.find(b => b.fromLine <= line.number && line.number <= b.toLine);
+	let after = line;
+	let above = null;
+	let below = null;
+	if (block) {
+		const { items } = block;
+		let top = items.length - 1;
+		while (top > 0 && items[top].line > line.number) top--;
+		for (let k = top - 1; k >= 0; k--) if (items[k].depth < items[top].depth) top = k;
+		after = doc.line(lastLineOf(block, items[top]));
+		above = [...items].reverse().find(item => item.line <= after.number);
+		below = items.find(item => item.line > after.number) ?? null;
+	} else {
+		below = blocks.find(b => b.fromLine === line.number + 1)?.items[0] ?? null;
+	}
+	const lowest = below ? below.depth : 0;
+	const placed = [];
+	const lines = kept.map(({ item }) => {
+		const parent = [...placed].reverse().find(p => p.was < item.depth);
+		const prev = placed[placed.length - 1];
+		const deepest = prev ? prev.now + 1 : above ? above.depth + 1 : lowest;
+		const now = parent ? parent.now + 1 : Math.max(lowest, Math.min(item.depth, deepest));
+		placed.push({ was: item.depth, now });
+		return renderItem({ ...item, depth: now, origDepth: item.depth }, unit);
+	});
+	// Text right under them would be theirs (out of sight with them): a blank line between.
+	const next = !block && !below && after.number < doc.lines ? doc.line(after.number + 1).text : null;
+	const apart = next !== null && !isBlank(next) && (isIndented(next) || !HARD_BREAK_RE.test(next)) ? "\n" : "";
+	return { from: after.to, insert: `\n${lines.join("\n")}${apart}` };
+}
+
 const ownEdit = Annotation.define(); // our own edits must not trigger sorting again
+const clickEdit = Annotation.define(); // a checkbox or × clicked: not done to what's selected
 const ownSelect = Annotation.define(); // our own selections (Ctrl/Cmd+A) are left as they are
 const refreshEffect = StateEffect.define();
 
 function writeItems(view, block, items, unit) {
-	const doc = view.state.doc;
+	const change = listChange(view.state.doc, block, items, unit, view.state.selection);
+	if (!change) return false;
+	const restoreScroll = keepScroll(view);
+	view.dispatch({ ...change, annotations: ownEdit.of(true) });
+	restoreScroll();
+	return true;
+}
+
+// The change that makes a checklist of `items` out of the one at `block` (null: none), and
+// where the cursor is then.
+function listChange(doc, block, items, unit, selection) {
 	const from = doc.line(block.fromLine).from;
 	const to = doc.line(block.toLine).to;
 	const rendered = items.map(item => renderItem(item, unit));
 	const insert = rendered.join("\n");
 	const old = doc.sliceString(from, to);
-	if (insert === old) return false;
+	if (insert === old) return null;
 	// Change only the part that differs, so the lines around it stay as they are.
 	let start = 0;
 	while (start < old.length && start < insert.length && old[start] === insert[start]) start++;
 	let end = 0;
 	while (end < old.length - start && end < insert.length - start
 		&& old[old.length - 1 - end] === insert[insert.length - 1 - end]) end++;
+	// Whole lines: for 0.7 s after a tap, Obsidian's phone app only shifts what it draws in
+	// place of "[ ]", links... along with a change. A line break that came into the middle
+	// of one broke the whole editor down.
+	start = insert.lastIndexOf("\n", start - 1) + 1;
+	const lineBreak = old.slice(old.length - end).indexOf("\n");
+	end = lineBreak < 0 ? 0 : end - lineBreak;
 	const changes = { from: from + start, to: to - end, insert: insert.slice(start, insert.length - end) };
 	// The cursor (and a selection) stays in the item it was in, at the same place in its
 	// text, also when the item moves (ticked, dragged, indented) - mapped through the
 	// change, it could land anywhere in the moved lines, even inside a "- [ ]".
-	const mapped = view.state.changes(changes);
+	const mapped = ChangeSet.of(changes, doc.length);
 	const place = pos => {
 		if (pos < from || pos > to) return mapped.mapPos(pos);
 		const line = doc.lineAt(pos);
@@ -521,17 +611,10 @@ function writeItems(view, block, items, unit) {
 		for (let i = 0; i < r; i++) at += lines[i].length + 1;
 		return at + Math.min((r === row ? lead(lines[r]) : lines[r].length) + column, lines[r].length);
 	};
-	const selection = view.state.selection;
-	const restoreScroll = keepScroll(view);
-	// No user event: right after a tick, undo history merges this with the tick
-	// itself, so one undo restores the list exactly.
-	view.dispatch({
+	return {
 		changes,
 		selection: EditorSelection.create(selection.ranges.map(r => EditorSelection.range(place(r.anchor), place(r.head))), selection.mainIndex),
-		annotations: ownEdit.of(true),
-	});
-	restoreScroll();
-	return true;
+	};
 }
 
 // Remember where the note (and anything around it that scrolls, like the Keep
@@ -630,7 +713,7 @@ function checklistExtension(plugin) {
 		const m = TASK_RE.exec(line.text);
 		if (!m || (m[3] !== " ") !== row.checked || (m[4] ?? "") !== row.text) return;
 		const pos = line.from + m[1].length + 3;
-		view.dispatch({ changes: { from: pos, to: pos + 1, insert: row.checked ? " " : "x" }, userEvent: "input" });
+		view.dispatch({ changes: { from: pos, to: pos + 1, insert: row.checked ? " " : "x" }, userEvent: "input", annotations: clickEdit.of(true) });
 	};
 
 	// The item on a line, in its checklist.
@@ -676,7 +759,7 @@ function checklistExtension(plugin) {
 		const from = first.from > 0 ? first.from - 1 : first.from;
 		const to = first.from > 0 ? last.to : Math.min(last.to + 1, doc.length);
 		const restoreScroll = keepScroll(view);
-		view.dispatch({ changes: { from, to }, selection: moveCursor ? { anchor: from } : undefined, userEvent: "delete", scrollIntoView: false });
+		view.dispatch({ changes: { from, to }, selection: moveCursor ? { anchor: from } : undefined, userEvent: "delete", scrollIntoView: false, annotations: clickEdit.of(true) });
 		restoreScroll();
 	};
 
@@ -1124,8 +1207,9 @@ function checklistExtension(plugin) {
 			for (let n = line.number + 1; n <= block.toLine; n++) {
 				if (!hiddenSet.has(n)) return textStart(doc, doc.line(n)) ?? doc.line(n).from;
 			}
-			// Every item is ticked: just above the list.
-			return block.fromLine > 1 ? doc.line(block.fromLine - 1).to : pos;
+			// Every item is ticked: just above the list (below the properties), or just under it.
+			if (block.fromLine > 1 && doc.line(block.fromLine - 1).to >= bodyStart(doc)) return doc.line(block.fromLine - 1).to;
+			return block.toLine < doc.lines ? doc.line(block.toLine + 1).from : pos;
 		};
 		// Only a plain cursor: a selection may start at a line's start (the checkbox stays drawn anyway).
 		const sel = tr.newSelection;
@@ -1179,13 +1263,21 @@ function checklistExtension(plugin) {
 		const bullet = parseTask(head.text, unit)?.bullet ?? "-";
 		const pad = depth => (unit.useTab ? "\t".repeat(depth) : " ".repeat(unit.tabSize * depth));
 		const change = (changes, anchor) => ({ changes, selection: { anchor }, userEvent: "input", scrollIntoView: true });
+		if (sel.empty && hiddenLines(block, settings()).has(lineNo)) {
+			// In the ticked section (every item is ticked): a new item under the list.
+			const at = doc.line(block.toLine).to;
+			const insert = `\n${pad(baseDepth(block.items))}${bullet} [ ] `;
+			return change({ from: at, insert }, at + insert.length);
+		}
 		if (sel.empty && lineNo === item.line && sel.from <= start && item.text.trim()) {
 			const insert = `${pad(item.depth)}${bullet} [ ] \n`;
 			return change({ from: head.from, insert }, sel.from + insert.length);
 		}
 		const lineStart = lineNo > item.line ? textStart(doc, doc.line(lineNo)) : null;
 		if (lineStart !== null && sel.from <= lineStart) {
-			const prev = doc.line(lineNo - 1);
+			let n = lineNo - 1;
+			while (n > item.line && !doc.line(n).text) n--; // (left there, it would end the list)
+			const prev = doc.line(n);
 			const insert = `\n${pad(item.depth)}${bullet} [${item.mark}] `;
 			return change({ from: prev.to, to: Math.max(lineStart, sel.to), insert }, prev.to + insert.length);
 		}
@@ -1256,6 +1348,107 @@ function checklistExtension(plugin) {
 		return [tr, { changes: indents, sequential: true }];
 	});
 
+	// What's typed where a list has no place to show it starts a new item, like in Keep:
+	//  - on the empty line right under a list (as text there it would be a line of the last
+	//    item, and out of sight with it if that's in the ticked section)
+	//  - in an item in the ticked section (the cursor waits there when every item is ticked
+	//    and there's no line under the list); deleting there deletes nothing
+	// Not what begins a list, heading, quote or table of its own.
+	const newItemHere = EditorState.transactionFilter.of(tr => {
+		const state = tr.startState;
+		const sel = state.selection.main;
+		const deletes = tr.isUserEvent("delete.backward") || tr.isUserEvent("delete.forward");
+		if (!tr.docChanged || !(deletes || tr.isUserEvent("input")) || tr.annotation(tickedEdit) || !sel.empty || !livePreview(state) || !enabledFor(state)) return tr;
+		const doc = state.doc;
+		const unit = indentUnit(app);
+		const line = doc.lineAt(sel.head);
+		const inside = findBlock(doc, line.number, unit);
+		const hidden = !!inside && hiddenLines(inside, settings()).has(line.number);
+		if (deletes) return hidden ? [] : tr;
+		const under = !inside && !line.text && line.number > 1 ? findBlock(doc, line.number - 1, unit) : null;
+		const block = hidden ? inside : under;
+		if (!block) return tr;
+		let typed = null;
+		let count = 0;
+		tr.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+			count++;
+			if (fromA === sel.head && toA === sel.head) typed = { text: inserted.toString(), afterCursor: Math.max(0, toB - tr.newSelection.main.head) };
+		});
+		if (count !== 1 || !typed || typed.text.startsWith("\n")) return tr;
+		if (!typed.text.trim()) return hidden ? [] : tr;
+		const [first, ...more] = typed.text.split("\n");
+		const isItem = parseTask(first, unit) !== null;
+		if (under && (isItem || /^[-*+>|#]/.test(first))) return tr;
+		const top = block.items.find(item => item.depth === baseDepth(block.items));
+		const inner = unit.useTab ? "\t".repeat(top.depth + 1) : " ".repeat(unit.tabSize * (top.depth + 1));
+		const lines = [isItem ? first : `${top.indent}${top.bullet} [ ] ${first.trimStart()}`,
+			...more.map(text => (parseTask(text, unit) || isIndented(text) ? text : inner + text))];
+		const at = under ? line.from : doc.line(block.toLine).to;
+		const insert = (under ? "" : "\n") + lines.join("\n");
+		return {
+			changes: { from: at, insert },
+			selection: { anchor: at + insert.length - typed.afterCursor },
+			userEvent: tr.annotation(Transaction.userEvent),
+			scrollIntoView: true,
+		};
+	});
+
+	// Deleting what's selected - typing over it, Enter, a paste, Backspace, Delete, Cut -
+	// leaves the ticked items in it, out of sight, as they are (see keptTicked).
+	const keepTicked = EditorState.transactionFilter.of(tr => {
+		if (!tr.docChanged || !(tr.isUserEvent("input") || tr.isUserEvent("delete"))) return tr;
+		if (tr.annotation(ownEdit) || tr.annotation(tickedEdit) || tr.annotation(clickEdit)) return tr;
+		const state = tr.startState;
+		const ranges = state.selection.ranges.filter(range => !range.empty);
+		if (!ranges.length || !livePreview(state) || !enabledFor(state)) return tr;
+		const unit = indentUnit(app);
+		const s = settings();
+		const parts = [];
+		tr.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+			const selected = ranges.some(range => fromA < range.to && toA > range.from);
+			parts.push({ fromA, toA, insert: inserted.toString(), hit: selected ? keptTicked(state.doc, fromA, toA, unit, s) : null });
+		});
+		const hits = parts.filter(part => part.hit);
+		if (!hits.length) return tr;
+		const [part] = hits;
+		const { hit } = part;
+		const clipped = hit.from !== part.fromA || hit.to !== part.toA;
+		// Several selections at once with ticked items in them, or nothing seen selected: rather nothing.
+		if (hits.length > 1 || (clipped && parts.length > 1) || hit.from > hit.to || (hit.from === hit.to && !part.insert)) return [];
+		const changes = clipped ? ChangeSet.of({ from: hit.from, to: hit.to, insert: part.insert }, state.doc.length) : tr.changes;
+		const end = changes.mapPos(hit.to, 1);
+		const done = clipped
+			? { changes, selection: EditorSelection.cursor(end), userEvent: tr.annotation(Transaction.userEvent), scrollIntoView: true }
+			: tr;
+		if (!hit.kept.length) return done;
+		const doc = clipped ? changes.apply(state.doc) : tr.newDoc;
+		return [done, { changes: placeTicked(doc, end, hit.kept, unit), sequential: true }];
+	});
+
+	// Cut: what's seen goes to the clipboard and away, the ticked items in it stay (as above;
+	// in the clipboard too, they'd come back twice with a paste).
+	const keepTickedCut = EditorView.domEventHandlers({
+		cut(event, view) {
+			const { state } = view;
+			const sel = state.selection;
+			if (sel.ranges.length > 1 || sel.main.empty || !event.clipboardData || !livePreview(state) || !enabledFor(state)) return false;
+			const hit = keptTicked(state.doc, sel.main.from, sel.main.to, indentUnit(app), settings());
+			if (!hit) return false;
+			let text = "";
+			let pos = hit.from;
+			for (const h of hit.kept) {
+				text += state.doc.sliceString(pos, h.from);
+				pos = h.to + 1;
+			}
+			if (pos < hit.to) text += state.doc.sliceString(pos, hit.to);
+			event.preventDefault();
+			event.clipboardData.clearData();
+			event.clipboardData.setData("text/plain", text);
+			view.dispatch({ changes: { from: sel.main.from, to: sel.main.to }, scrollIntoView: true, userEvent: "delete.cut" });
+			return true;
+		},
+	});
+
 	// Keep-style keys in checklists:
 	//  - Enter: Keep's rules (see below), never Obsidian's list rules.
 	//  - Shift+Enter starts a new line inside the item, lined up with its text.
@@ -1290,6 +1483,7 @@ function checklistExtension(plugin) {
 				// The line above as shown: ticked items in between are in the ticked section.
 				const block = findBlock(state.doc, line.number, indentUnit(app));
 				const hiddenSet = block ? hiddenLines(block, settings()) : new Set();
+				if (hiddenSet.has(line.number)) return true;
 				let n = line.number - 1;
 				while (n > 1 && hiddenSet.has(n)) n--;
 				if (n < 1 || state.doc.line(n).from < bodyStart(state.doc) || hiddenSet.has(n)) return true;
@@ -1299,9 +1493,10 @@ function checklistExtension(plugin) {
 					view.dispatch({ changes: { from: prev.from, to: prev.to + 1 }, selection: { anchor: sel.head - (prev.to + 1 - prev.from) }, userEvent: "delete.backward", scrollIntoView: true });
 					return true;
 				}
-				// The item's text (and its further lines) joins the end of that line.
+				// The item's text (and its further lines) joins the end of that line, its sub-items
+				// follow: left behind, they'd be under a ticked item, out of sight.
 				const found = block?.items.find(i => i.line === line.number);
-				const end = found ? state.doc.line(found.line + found.extra.length).to : line.to;
+				const end = !found ? line.to : state.doc.line(n < line.number - 1 ? lastLineOf(block, found) : found.line + found.extra.length).to;
 				const changes = state.changes([{ from: prev.to, insert: state.doc.sliceString(sel.head, end) }, { from: line.from - 1, to: end }]);
 				view.dispatch({ changes, selection: { anchor: prev.to }, userEvent: "delete.backward", scrollIntoView: true });
 				return true;
@@ -1320,7 +1515,8 @@ function checklistExtension(plugin) {
 				const hiddenSet = block ? hiddenLines(block, settings()) : new Set();
 				let n = line.number + 1;
 				while (n < state.doc.lines && hiddenSet.has(n)) n++;
-				if (hiddenSet.has(n)) return true;
+				// Out of sight up to the end of the list: nothing to join.
+				if (hiddenSet.has(n) || (n > line.number + 1 && n > block.toLine)) return true;
 				const next = state.doc.line(n);
 				const end = textStart(state.doc, next);
 				if (end === null) return false;
@@ -1329,9 +1525,10 @@ function checklistExtension(plugin) {
 					view.dispatch({ changes: { from: line.from, to: line.to + 1 }, selection: { anchor: end - (line.to + 1 - line.from) }, userEvent: "delete.forward" });
 					return true;
 				}
-				// The next item's text (and its further lines) joins the end of this line.
+				// The next item's text (and its further lines) joins the end of this line, its
+				// sub-items follow (see Backspace).
 				const found = block?.items.find(i => i.line === n);
-				const nextEnd = found ? state.doc.line(found.line + found.extra.length).to : next.to;
+				const nextEnd = found ? state.doc.line(lastLineOf(block, found)).to : next.to;
 				if (n === line.number + 1) {
 					view.dispatch({ changes: { from: line.to, to: end }, userEvent: "delete.forward" });
 					return true;
@@ -1418,45 +1615,48 @@ function checklistExtension(plugin) {
 	});
 
 	// Ticking or unticking an item (same line, only the tick changed): tick its sub-items
-	// along, untick the items it's under - like Keep. Nothing moves (see tickedLayout).
-	const onTick = EditorView.updateListener.of(update => {
-		if (!update.docChanged) return;
+	// along, untick the items it's under - like Keep. All one change, so that one undo takes
+	// it back (made a moment later, it took two). Nothing moves (see tickedLayout).
+	const tickAlong = EditorState.transactionFilter.of(tr => {
+		if (!tr.docChanged || tr.annotation(ownEdit)) return tr;
 		const s = settings();
-		if (!s.sinkTicked && !s.tickSubItems) return;
-		if (update.transactions.some(tr => tr.annotation(ownEdit) || tr.isUserEvent("undo") || tr.isUserEvent("redo"))) return;
-		if (!enabledFor(update.state)) return;
+		if (!s.sinkTicked && !s.tickSubItems) return tr;
 		const unit = indentUnit(app);
+		const doc = tr.newDoc;
 		let toggled = null;
-		update.changes.iterChanges((fromA, toA, fromB, toB) => {
+		tr.changes.iterChanges((fromA, toA, fromB, toB) => {
 			if (toggled !== null) return;
-			const oldLine = update.startState.doc.lineAt(fromA);
-			const newLine = update.state.doc.lineAt(fromB);
+			const oldLine = tr.startState.doc.lineAt(fromA);
+			const newLine = doc.lineAt(fromB);
 			if (toA > oldLine.to || toB > newLine.to) return;
 			const before = parseTask(oldLine.text, unit);
 			const after = parseTask(newLine.text, unit);
 			if (before && after && before.checked !== after.checked && before.text === after.text && before.depth === after.depth) {
-				toggled = newLine.from;
+				toggled = newLine.number;
 			}
 		});
-		if (toggled === null) return;
-		const view = update.view;
-		setTimeout(() => {
-			if (!view.dom.isConnected || toggled > view.state.doc.length) return;
-			const lineNo = view.state.doc.lineAt(toggled).number;
-			const block = findBlock(view.state.doc, lineNo, unit);
-			if (!block) return;
-			const items = block.items.map(item => ({ ...item }));
-			const index = items.findIndex(item => item.line === lineNo);
-			if (index < 0) return;
-			if (s.tickSubItems) {
-				for (let i = index + 1; i < descendantsEnd(items, index); i++) {
-					items[i].checked = items[index].checked;
-					items[i].mark = items[index].checked ? (items[i].checked && items[i].mark !== " " ? items[i].mark : "x") : " ";
-				}
+		if (toggled === null || !enabledFor(tr.startState)) return tr;
+		const block = findBlock(doc, toggled, unit);
+		const index = block ? block.items.findIndex(item => item.line === toggled) : -1;
+		if (index < 0) return tr;
+		const items = block.items.map(item => ({ ...item }));
+		if (s.tickSubItems) {
+			for (let i = index + 1; i < descendantsEnd(items, index); i++) {
+				items[i].checked = items[index].checked;
+				items[i].mark = items[index].checked ? (items[i].mark !== " " ? items[i].mark : "x") : " ";
 			}
-			const top = s.tickSubItems && !items[index].checked ? untickParents(items, index) : index;
-			writeItems(view, block, plugin.formerPlace(fileOf(view.state)?.path, items, top), unit);
-		}, 0);
+		}
+		const top = s.tickSubItems && !items[index].checked ? untickParents(items, index) : index;
+		const placed = plugin.formerPlace(fileOf(tr.startState)?.path, items, top);
+		if (placed !== items) {
+			const change = listChange(doc, block, placed, unit, tr.newSelection);
+			return change ? [tr, { ...change, sequential: true }] : tr;
+		}
+		const changes = items.filter((item, i) => item.mark !== block.items[i].mark).map(item => {
+			const from = doc.line(item.line).from + item.indent.length + 3;
+			return { from, to: from + 1, insert: item.mark };
+		});
+		return changes.length ? [tr, { changes, sequential: true }] : tr;
 	});
 
 	// Measure, per indent level, where item text starts (H) and where the spacer
@@ -1508,6 +1708,7 @@ function checklistExtension(plugin) {
 			const doc = v.state.doc;
 			const ranges = v.state.selection.ranges;
 			const touched = line => ranges.some(r => r.from <= line.to && r.to >= line.from);
+			const live = livePreview(v.state); // (where the prefix is drawn all the same)
 			const lineElAt = pos => {
 				const at = v.domAtPos(pos);
 				return (at.node.nodeType === 3 ? at.node.parentElement : at.node)?.closest?.(".cm-line") ?? null;
@@ -1562,7 +1763,7 @@ function checklistExtension(plugin) {
 					const depth = Math.min(item.depth, MAX_STYLED_DEPTH);
 					const head = doc.line(item.line);
 					if (head.to < v.viewport.from || head.from > v.viewport.to) continue;
-					if (hangs[depth] === undefined && !touched(head) && item.text.trim()) {
+					if (hangs[depth] === undefined && (!touched(head) || (live && this.values[depth] === undefined)) && /^\S/.test(item.text)) {
 						const headEl = lineElAt(head.from);
 						const x = headEl && letterX(head.from + textOffset(head.text), headEl);
 						if (typeof x === "number") hangs[depth] = Math.round(x * 100) / 100; // sub-pixel: the em-based measures give fractions
@@ -1608,7 +1809,17 @@ function checklistExtension(plugin) {
 		return true;
 	};
 	plugin.indentChecklistItem = indentItem;
-	const tabKey = Prec.highest(keymap.of([{ key: "Tab", run: indentItem }]));
+	// Outdenting on an item's further line (its text's, not the item's, place) does nothing,
+	// like indenting there: without its indentation, the line would fall out of the item.
+	const onFurtherLine = view => {
+		if (!enabledFor(view.state)) return false;
+		const { doc, selection } = view.state;
+		const n = doc.lineAt(selection.main.head).number;
+		const block = selection.ranges.length === 1 && n === doc.lineAt(selection.main.anchor).number ? findBlock(doc, n, indentUnit(app)) : null;
+		return !!block && !block.items.some(item => item.line === n);
+	};
+	plugin.onFurtherLine = onFurtherLine;
+	const tabKey = Prec.highest(keymap.of([{ key: "Tab", run: indentItem }, { key: "Shift-Tab", run: onFurtherLine }]));
 
 	// Undo, redo, pin and colour buttons in the note's top bar (also in pop-up editors).
 	const headerButtons = ViewPlugin.fromClass(class {
@@ -1798,7 +2009,7 @@ function checklistExtension(plugin) {
 		}
 	});
 
-	return [decorations, currentItem, notePlaceholder, keepPropertiesClosed, keepCursorOut, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, onTick, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
+	return [decorations, currentItem, notePlaceholder, keepPropertiesClosed, keepCursorOut, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, tickAlong, newItemHere, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
 }
 
 // ----- settings tab -------------------------------------------------------------------------
@@ -1954,6 +2165,15 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 				return original.call(indentCommand, editor, ctx);
 			};
 			this.register(() => { indentCommand.editorCallback = original; });
+		}
+		const outdentCommand = this.app.commands?.commands?.["editor:unindent-list"];
+		if (outdentCommand?.editorCallback) {
+			const original = outdentCommand.editorCallback;
+			outdentCommand.editorCallback = (editor, ctx) => {
+				if (editor?.cm && this.onFurtherLine?.(editor.cm)) return;
+				return original.call(outdentCommand, editor, ctx);
+			};
+			this.register(() => { outdentCommand.editorCallback = original; });
 		}
 
 		// Links in a pop-up's note open in the pop-up (see NoteModal.openLink), not in the tab

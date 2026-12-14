@@ -506,6 +506,15 @@ def main():
         reset()
         js(CM + "const d = cm.state.doc.toString(); cm.dispatch({ selection: { anchor: d.indexOf('Top two'), head: d.indexOf('Top two') + 3 } });")
         lt.check("not while text is selected (moving a selection's handles)", swipe("Top two", 90) == base)
+        # For 0.7 s after a tap, Obsidian's phone app only shifts what it draws in place of "[ ]",
+        # links...: a line break that came into the middle of one broke the editor down.
+        moved = js(CM + """cm.dispatch({ changes: { from: 0, to: cm.state.doc.length, insert: '- [ ] 1\\n\\t- [x] \\n- [ ] ' } }); await wait(900);
+            cm.focus(); cm.dispatch({ selection: { anchor: cm.state.doc.length }, userEvent: 'select.pointer' }); await wait(30);
+            let broke = null;
+            try { app.plugins.plugins['full-keep-mode'].shiftItem(cm, 3, 1); } catch (e) { broke = e.message; }
+            await wait(300);
+            return { broke, text: cm.state.doc.toString() };""")
+        lt.check("moving an item right after tapping into it doesn't break the editor", moved == {"broke": None, "text": "- [ ] 1\n\t- [ ] \n\t- [x] "}, moved)
 
         edges()
     finally:

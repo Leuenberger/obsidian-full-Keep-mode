@@ -121,7 +121,8 @@ function selfCheck(build) {
 	return found;
 }
 
-if (typeof process !== "undefined" && typeof require === "function") {
+// (Not inside Obsidian, where monkey.py loads this: its windows have Node's functions, too.)
+if (typeof window === "undefined" && typeof require === "function") {
 	const source = require("fs").readFileSync(require("path").join(__dirname, "..", "main.js"), "utf8");
 	const found = selfCheck(loadBuild(source));
 	found.slice(0, 5).forEach(line => console.log(`FAIL  ${line}`));

@@ -39,6 +39,8 @@ class Obsidian:
                              "The tests only run in their own vault, so they can't touch real notes.")
         self.ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=60, suppress_origin=True)
         self.ids = itertools.count(1)
+        # The page acts as if its window were in front, also while someone works in another one.
+        self.call("Emulation.setFocusEmulationEnabled", enabled=True)
 
     def call(self, method, **params):
         msg_id = next(self.ids)
@@ -597,6 +599,79 @@ def main():
         open_note("no-break space", "- [ ] A\n- [ ] B\n- [ ] C\n")
         n = ob.js("return window.__tcLeaf.view.editor.cm.contentDOM.querySelectorAll('.cm-line.fkm-item').length;")
         check("an item with a no-break space after its checkbox is an item (Obsidian draws it as one)", n == 3, n)
+
+        # Found by the random testing (monkey.py): what's typed, deleted or ticked around items
+        # in the ticked section.
+        def then(note, at, do, start=False):
+            """The note after something's done with the cursor at (the end of) a text."""
+            open_note(f"around {next(enter_notes)}", note)
+            ob.js(PRELUDE + f"""const cm = window.__tcLeaf.view.editor.cm; cm.focus(); const d = cm.state.doc.toString();
+                cm.dispatch({{ selection: {{ anchor: {f"d.indexOf({json.dumps(at)}) + {0 if start else len(at)}" if at else "d.length"} }} }}); await wait(200);""")
+            do()
+            time.sleep(0.3)
+            return text()
+        def types(*pieces):
+            def do():
+                for piece in pieces:
+                    ob.call("Input.insertText", text=piece)
+                    time.sleep(0.2)
+            return do
+        got = then("- [ ] A\n- [x] B\n", "", types("n", "ew"))
+        check("typing on the empty line under a list starts a new item (it vanished into the ticked item above)",
+              got == "- [ ] A\n- [x] B\n- [ ] new" and displayed() == "A\nnew\n--\n✓B", (repr(got), displayed()))
+        got = then("- [x] A\n", "", types("n", "ew"))
+        check("…also if every item is ticked", got == "- [x] A\n- [ ] new", repr(got))
+        got = then("- [x] A", "", types("n", "ew"))
+        check("…and with no line under the list", got == "- [x] A\n- [ ] new", repr(got))
+        got = then("- [x] A", "", lambda: key("Backspace", 8))
+        check("…where Backspace doesn't touch the ticked item", got == "- [x] A", repr(got))
+        got = then("- [ ] A\n", "", types("-", " plain"))
+        check("…but a list of another kind can still be begun there", got == "- [ ] A\n- plain", repr(got))
+        got = then("- [ ] A\n- [x] B\n", "A", lambda: key("Delete", 46))
+        check("Delete at the end of the last open item leaves the ticked ones below alone", got == "- [ ] A\n- [x] B\n", repr(got))
+        joined = "- [ ] AC\n\t- [ ] C1\n- [x] B\n- [ ] D\n"
+        got = then("- [ ] A\n- [x] B\n- [ ] C\n\t- [ ] C1\n- [ ] D\n", "A", lambda: key("Delete", 46))
+        check("joining an item to one above ticked ones brings its sub-items along (they vanished under the ticked ones)", got == joined, repr(got))
+        got = then("- [ ] A\n- [x] B\n- [ ] C\n\t- [ ] C1\n- [ ] D\n", "C\n", lambda: key("Backspace", 8), start=True)
+        check("…also with Backspace", got == joined, repr(got))
+        got = then("- [ ] A\n\tmore\n- [ ] B\n", "more", lambda: key("Tab", 9, 8))
+        check("Shift+Tab on an item's further line leaves it in the item", got == "- [ ] A\n\tmore\n- [ ] B\n", repr(got))
+        got = enters("- [ ] A\n\n\tmore\n- [ ] B\n", "more", 1, at_start=True)
+        check("Enter at the start of an item's further line after an empty one: still one list", got == "- [ ] A\n- [ ] Xmore\n- [ ] B\n", repr(got))
+        for what, note, label, ticked in (("ticking an item with sub-items", "- [ ] A\n\t- [ ] A1\n\t- [x] A2\n- [ ] B\n", "A", "- [x] A\n\t- [x] A1\n\t- [x] A2\n- [ ] B\n"),
+                                          ("unticking a sub-item", "- [x] A\n\t- [x] A1\n\t- [x] A2\n- [ ] B\n", "A2", "- [ ] A\n\t- [x] A1\n\t- [ ] A2\n- [ ] B\n")):
+            open_note(f"tick undo {label}", note)
+            click_checkbox(label)
+            after = text()
+            undo()
+            check(f"{what}: one undo takes all of it back", (after, text()) == (ticked, note), (repr(after), repr(text())))
+
+        # Deleting what's selected takes away what's seen: ticked items in between (out of
+        # sight, in the ticked section) stay - they used to go along unseen.
+        shop = "- [ ] Milk\n- [x] Eggs\n- [ ] Bread\n- [ ] Butter\n"
+        def selected(do):
+            open_note(f"selection {next(enter_notes)}", shop)
+            ob.js(PRELUDE + """const cm = window.__tcLeaf.view.editor.cm; cm.focus(); const d = cm.state.doc.toString();
+                cm.dispatch({ selection: { anchor: d.indexOf("Milk") + 4, head: d.indexOf("Butter") }, userEvent: "select" }); await wait(300);""")
+            out = do()
+            time.sleep(0.3)
+            return text(), out
+        got, _ = selected(lambda: key("Backspace", 8))
+        check("deleting a selection across items leaves the ticked item in between as it is",
+              got == "- [ ] MilkButter\n- [x] Eggs\n" and displayed() == "MilkButter\n--\n✓Eggs", (repr(got), displayed()))
+        undo()
+        check("…one undo brings all of it back", text() == shop, repr(text()))
+        got, _ = selected(types("X"))
+        check("…also typing over it", got == "- [ ] MilkXButter\n- [x] Eggs\n", repr(got))
+        got, _ = selected(lambda: key("Enter", 13))
+        check("…and Enter", got == "- [ ] Milk\n- [ ] Butter\n- [x] Eggs\n", repr(got))
+        got, cut = selected(lambda: ob.js("""const cm = window.__tcLeaf.view.editor.cm; const data = new DataTransfer();
+            cm.contentDOM.dispatchEvent(new ClipboardEvent("cut", { clipboardData: data, bubbles: true, cancelable: true }));
+            return data.getData("text/plain");"""))
+        check("…and Cut, which takes only what's seen (a paste would bring the ticked item twice)",
+              (got, cut) == ("- [ ] MilkButter\n- [x] Eggs\n", "\n- [ ] Bread\n- [ ] "), (repr(got), repr(cut)))
+        got = then(shop, "Bread", lambda: (key("a", 65, 2), key("Backspace", 8)))
+        check("…and select all, then Backspace: the ticked item stays, in the ticked section", got == "\n- [x] Eggs", repr(got))
 
         # Keep's x: on the item being edited, deletes it with its sub-items; Undo brings it back.
         open_note("delete x", "- [ ] A\n- [ ] B\n\t- [ ] B1\n\t\tmore of B1\n- [ ] C\n")
@@ -1188,6 +1263,8 @@ def main():
                 const f = app.vault.getAbstractFileByPath(FOLDER + '/Card A.md');
                 p.showReminder(f, moment(), false); await wait(200);
                 [...document.querySelectorAll('.notice a')].filter(a => a.textContent === 'Open').pop().click(); await wait(1800);
+                // (the note is loaded into the pop-up's editor first: slower in an Obsidian just started)
+                for (let i = 0; i < 40 && !document.querySelector('.fkm-note-modal'); i++) await wait(100);
                 const active = app.workspace.getMostRecentLeaf()?.view?.getViewType();
                 document.querySelectorAll('.notice').forEach(n => { if (n.textContent.includes('Card A')) n.remove(); });
                 note.detach();
