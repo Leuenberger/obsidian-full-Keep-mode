@@ -83,7 +83,13 @@
 		return lines.join("\n");
 	}
 
-	const DO = { look: 4, type: 6, tickOpen: 4, tickCard: 6, pin: 2, color: 2, outside: 4, outsideOpen: 4, switch: 3, drag: 3, search: 2, newNote: 2, tab: 1, rename: 1 };
+	const DO = { look: 4, type: 6, tickOpen: 4, tickCard: 6, pin: 2, color: 2, outside: 4, outsideOpen: 4, switch: 3, drag: 3, search: 2, newNote: 2, tab: 1, rename: 1, newTitled: 3, propsTyping: 3 };
+	// A note's text: its properties first and whole, nothing glued to a "---" ("" if not).
+	const broken = text => {
+		if (/^(?:keep_\w+|tags):/m.test(text.replace(/^---\n[\s\S]*?\n---\n/, ""))) return "properties ended up in the note's text";
+		if (/\S---$/m.test(text)) return "text got glued to a \"---\"";
+		return "";
+	};
 	const KINDS = Object.entries(DO).flatMap(([kind, weight]) => Array(weight).fill(kind));
 	const note = r => window.__monkey.episode(Math.floor(r() * 1e9)).text.replace(/^---\n[\s\S]*?\n---\n/, "");
 	const withOrder = text => `---\nkeep_order: ${order()}\n---\n${text}`;
@@ -205,6 +211,57 @@
 				await app.fileManager.renameFile(file, to);
 				await sleep(400);
 				return null;
+			}
+			case "newTitled": {
+				// A new note: a title, Enter, and right away typing or pasting its text.
+				await p.newNote({ list: r() < 0.5 });
+				const m = await until(() => { const x = popup(); return x?.leaf?.view?.editor?.cm ? x : null; });
+				if (!m) return "a new note doesn't open";
+				await sleep(400);
+				const view = m.leaf.view;
+				const made = view.file;
+				if (made.path.startsWith(`${F}/Card `)) return null;
+				const title = `Monkey new ${Math.floor(r() * 1e6)}`;
+				const el = view.contentEl.querySelector(".fkm-title");
+				if (!el) return "a new note has no title field";
+				el.focus();
+				el.textContent = title;
+				el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+				el.blur();
+				await sleep(at([0, 0, 20, 60, 150, 400], r()));
+				const cm = view.editor.cm;
+				if (view.file !== made) throw new Error("Not the new test note: stopping.");
+				const typed = r() < 0.5 ? "Typed words" : "Pasted one\nPasted two";
+				if (typed.includes("\n")) {
+					const data = new DataTransfer();
+					data.setData("text/plain", typed);
+					cm.contentDOM.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+				} else cm.dispatch(cm.state.replaceSelection(typed), { userEvent: "input.type" });
+				await sleep(1200);
+				const wrong = await close();
+				await sleep(500);
+				const text = await app.vault.read(made);
+				await app.vault.trash(made, true);
+				if (wrong) return wrong;
+				if (!text.startsWith(`---\nkeep_title: ${title}\n---\n`)) return `a new note's title didn't make its properties the first thing in it (${JSON.stringify(text.slice(0, 60))})`;
+				if (!text.slice(text.indexOf("\n---\n") + 5).replace(/^- \[ \] /, "").startsWith(typed.split("\n")[0])) return `what's typed in a new note right after its title isn't right under the properties (${JSON.stringify(text.slice(0, 90))})`;
+				return broken(text) || await untouched();
+			}
+			case "propsTyping": {
+				// The note's colour, pin or a label changed while what's typed isn't saved yet.
+				const wrong = await open(file);
+				if (wrong) return wrong;
+				const cm = editorOf(file);
+				cm.focus();
+				const end = cm.state.doc.length;
+				cm.dispatch({ selection: { anchor: end }, userEvent: "select.pointer" });
+				cm.dispatch(cm.state.replaceSelection(" typed"), { userEvent: "input.type" });
+				const view = popup().leaf.view;
+				const change = at([() => p.setColor(file, at(["blue", "red", null], r())), () => p.togglePin(view), () => p.setLabel(file, "Lbl", r() < 0.5)], r());
+				await change();
+				const text = cm.state.doc.toString();
+				if (!text.includes(" typed")) return "changing a note's properties lost what was just typed";
+				return await close() ?? await saved(file, text) ?? (broken(text) || await untouched(file));
 			}
 		}
 		return null;

@@ -26,6 +26,7 @@
 const obsidian = require("obsidian");
 const { EditorView, Decoration, WidgetType, ViewPlugin, keymap } = require("@codemirror/view");
 const { EditorState, EditorSelection, ChangeSet, StateField, StateEffect, Annotation, Prec, Transaction } = require("@codemirror/state");
+const { isolateHistory } = require("@codemirror/commands");
 
 const DEFAULT_SETTINGS = {
 	sinkTicked: true, // move ticked items below the divider
@@ -1131,20 +1132,45 @@ function checklistExtension(plugin) {
 	// The note's properties (front matter, hidden like in Keep) are no text to type in:
 	// typing, Enter, Backspace or a paste never change them, and the cursor never goes
 	// there - a new line at the very start of a note used to break them open.
+	// The properties stay the first thing in the note, whole: nothing typed, pasted, dropped
+	// or deleted lands in front of them or in them (not even at their very edges), and the
+	// cursor goes below them whenever they come or change - a title given to a new note used
+	// to put them in under the cursor, and what was typed next landed in front of them.
+	const userEdit = tr => ["input", "delete", "move", "drop"].some(e => tr.isUserEvent(e));
 	const keepPropertiesClosed = [
 		EditorState.changeFilter.of(tr => {
-			if (!tr.docChanged || !["input", "delete", "move", "drop"].some(e => tr.isUserEvent(e))) return true;
+			if (!tr.docChanged || !userEdit(tr)) return true;
 			const start = bodyStart(tr.startState.doc);
 			return start > 0 ? [0, start - 1] : true;
 		}),
 		EditorState.transactionFilter.of(tr => {
-			if (!tr.selection || !enabledFor(tr.state)) return tr;
+			if (!(tr.selection || tr.docChanged) || !enabledFor(tr.state)) return tr;
 			const start = bodyStart(tr.newDoc);
-			if (!start || tr.selection.ranges.every(r => r.from >= start)) return tr;
-			const ranges = tr.selection.ranges.map(r => EditorSelection.range(Math.max(r.anchor, start), Math.max(r.head, start)));
-			return [tr, { selection: EditorSelection.create(ranges, tr.selection.mainIndex), sequential: true }];
+			const sel = tr.newSelection;
+			if (!start || sel.ranges.every(r => r.from >= start)) return tr;
+			const ranges = sel.ranges.map(r => EditorSelection.range(Math.max(r.anchor, start), Math.max(r.head, start)));
+			return [tr, { selection: EditorSelection.create(ranges, sel.mainIndex), sequential: true }];
 		}),
 	];
+	// What's typed, pasted, dropped or deleted at the properties' very edges goes below them.
+	// (Its own filter, before keepCursorOut's: the cursor it leaves is put right too.)
+	const keepPropertiesFirst = EditorState.transactionFilter.of(tr => {
+		if (!tr.docChanged || !userEdit(tr) || !enabledFor(tr.startState)) return tr;
+		const start = bodyStart(tr.startState.doc);
+		if (!start) return tr;
+		let touches = false;
+		tr.changes.iterChangedRanges(fromA => {
+			if (fromA < start) touches = true;
+		});
+		if (!touches) return tr;
+		const parts = [];
+		tr.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+			parts.push({ from: Math.max(fromA, start), to: Math.max(toA, start), insert: inserted });
+		});
+		const changes = ChangeSet.of(parts.filter(p => p.from < p.to || p.insert.length), tr.startState.doc.length);
+		if (changes.empty) return [];
+		return { changes, selection: EditorSelection.cursor(changes.mapPos(start, 1)), userEvent: tr.annotation(Transaction.userEvent), scrollIntoView: true };
+	});
 
 	// The item the cursor is in (its first line), for Keep's ×.
 	const currentItem = StateField.define({
@@ -2009,7 +2035,7 @@ function checklistExtension(plugin) {
 		}
 	});
 
-	return [decorations, currentItem, notePlaceholder, keepPropertiesClosed, keepCursorOut, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, tickAlong, newItemHere, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
+	return [decorations, currentItem, notePlaceholder, keepPropertiesClosed, keepCursorOut, keepPropertiesFirst, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, tickAlong, newItemHere, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
 }
 
 // ----- settings tab -------------------------------------------------------------------------
@@ -2260,7 +2286,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			const title = cache?.frontmatter?.[TITLE_PROPERTY];
 			const words = text => String(text).normalize("NFC").replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
 			if (typeof title === "string" && words(title) !== words(file.basename)) {
-				void this.app.fileManager.processFrontMatter(file, fm => {
+				void this.editProperties(file, fm => {
 					fm[TITLE_PROPERTY] = file.basename;
 				});
 			}
@@ -2635,7 +2661,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	async setTitle(file, text) {
 		const title = text.replace(/\s+/g, " ").trim();
 		if (!file || title === this.titleOf(file)) return;
-		await this.app.fileManager.processFrontMatter(file, fm => {
+		await this.editProperties(file, fm => {
 			fm[TITLE_PROPERTY] = title; // "" = no title (the file keeps its name)
 		});
 		const name = this.safeName(title);
@@ -2763,13 +2789,13 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	// Archived, a note isn't pinned; unarchived, it's pinned only if `pinned` says so.
 	async setArchived(file, archive, { pinned = false } = {}) {
 		if (archive) {
-			await this.app.fileManager.processFrontMatter(file, fm => {
+			await this.editProperties(file, fm => {
 				fm[ARCHIVE_PROPERTY] = true;
 				delete fm[PIN_PROPERTY];
 			});
 			return;
 		}
-		await this.app.fileManager.processFrontMatter(file, fm => {
+		await this.editProperties(file, fm => {
 			delete fm[ARCHIVE_PROPERTY];
 			if (pinned) fm[PIN_PROPERTY] = true;
 			else delete fm[PIN_PROPERTY];
@@ -2781,7 +2807,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		// The tag may also be written in the note itself (e.g. by an import): remove it there too.
 		// A line that held only the tag goes away.
 		const tag = new RegExp(`(^|[ \\t])#${ARCHIVE_TAG}(?=\\s|$)`, "gi");
-		await this.app.vault.process(file, text => text.split("\n").flatMap(line => {
+		await this.editNote(file, text => text.split("\n").flatMap(line => {
 			if (!line.match(tag)) return [line];
 			const rest = line.replace(tag, "$1").trimEnd();
 			return rest.trim() ? [rest] : [];
@@ -2805,7 +2831,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	}
 
 	async setReminder(file, time) {
-		await this.app.fileManager.processFrontMatter(file, fm => {
+		await this.editProperties(file, fm => {
 			if (time) fm[REMINDER_PROPERTY] = time.format("YYYY-MM-DDTHH:mm");
 			else delete fm[REMINDER_PROPERTY];
 		});
@@ -2944,6 +2970,66 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		new obsidian.Notice(`Saved ${log.length} steps to "${path}".`);
 	}
 
+	// ----- changing a note ----------------------------------------------------------------
+	// A note open in an editor (a tab, the pop-up, or loaded for it) is changed in that
+	// editor, which then saves it. Changed on disk underneath it, Obsidian merges that with
+	// what's just been typed and not saved yet - typed at the same place (a new note's first
+	// words, the properties its title brings) it came out in front of the properties, or
+	// was lost. Every change the plugin makes to a note's text or properties goes here.
+
+	// The editor a note is open in (where it can be typed in), or null.
+	editorOf(file) {
+		const views = this.app.workspace.getLeavesOfType("markdown").map(leaf => leaf.view);
+		for (const entry of this.popupPool ?? []) if (entry.leaf?.view) views.push(entry.leaf.view);
+		return views.find(view => view instanceof obsidian.MarkdownView && view.file === file
+			&& view.getMode() === "source" && view.editor?.cm) ?? null;
+	}
+
+	// `change`: the note's text -> its new text. Returns the new text.
+	async editNote(file, change) {
+		const view = this.editorOf(file);
+		if (!view) return this.app.vault.process(file, change);
+		const cm = view.editor.cm;
+		const old = cm.state.doc.toString();
+		const text = change(old);
+		if (text !== old) {
+			let from = 0;
+			while (from < old.length && from < text.length && old[from] === text[from]) from++;
+			let end = 0;
+			while (end < old.length - from && end < text.length - from && old[old.length - 1 - end] === text[text.length - 1 - end]) end++;
+			const changes = ChangeSet.of({ from, to: old.length - end, insert: text.slice(from, text.length - end) }, old.length);
+			// A step of its own for Undo, as when Obsidian loaded the change from the file (kept
+			// out of the history, Undo of the edits before it lands in the wrong place).
+			const spec = { changes, annotations: [ownEdit.of(true), isolateHistory.of("full")] };
+			if (from < bodyStart(cm.state.doc)) {
+				// In the properties: Obsidian lets only changes that bypass the editor's filters
+				// in there. The cursor goes below them (what the filters would do).
+				const start = bodyStart(changes.apply(cm.state.doc));
+				const sel = cm.state.selection.map(changes);
+				spec.selection = EditorSelection.create(sel.ranges.map(r => EditorSelection.range(Math.max(r.anchor, start), Math.max(r.head, start))), sel.mainIndex);
+				spec.filter = false;
+			}
+			const restoreScroll = keepScroll(cm);
+			cm.dispatch(spec);
+			restoreScroll();
+		}
+		await view.save();
+		return text;
+	}
+
+	// `change`: gets the note's properties to change (like Obsidian's processFrontMatter).
+	async editProperties(file, change) {
+		if (!this.editorOf(file)) return this.app.fileManager.processFrontMatter(file, change);
+		await this.editNote(file, text => {
+			const info = obsidian.getFrontMatterInfo(text);
+			const properties = (info.exists ? obsidian.parseYaml(info.frontmatter) : null) ?? {};
+			change(properties);
+			const yaml = Object.keys(properties).length ? obsidian.stringifyYaml(properties) : "";
+			const body = info.exists ? text.slice(info.contentStart) : text;
+			return (yaml ? `---\n${yaml}---\n` : "") + body; // (no properties left: no block, like Obsidian's)
+		});
+	}
+
 	// ----- pin and colour -----------------------------------------------------------------
 
 	frontmatterOf(file) {
@@ -2973,7 +3059,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			const order = Number(this.frontmatterOf(f)[ORDER_PROPERTY]);
 			return f !== file && Number.isFinite(order) ? Math.max(max, order) : max;
 		}, 0);
-		await this.app.fileManager.processFrontMatter(file, fm => {
+		await this.editProperties(file, fm => {
 			if (pinned) delete fm[PIN_PROPERTY];
 			else fm[PIN_PROPERTY] = true;
 			fm[ORDER_PROPERTY] = top + 1;
@@ -3008,7 +3094,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	}
 
 	async setColor(file, colorId) {
-		await this.app.fileManager.processFrontMatter(file, fm => {
+		await this.editProperties(file, fm => {
 			if (colorId) fm[COLOR_PROPERTY] = colorId;
 			else delete fm[COLOR_PROPERTY];
 		});
@@ -3449,7 +3535,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	async tickInFile(file, bodyLine) {
 		const unit = indentUnit(this.app);
 		const s = this.settings;
-		await this.app.vault.process(file, text => {
+		await this.editNote(file, text => {
 			const front = text.match(/^---\n[\s\S]*?\n---\n/)?.[0] ?? "";
 			const lines = text.split("\n");
 			const n = front.split("\n").length - 1 + bodyLine + 1; // line number in the whole text
@@ -3533,7 +3619,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 
 	// Add or remove a label (a tag in the note's properties).
 	async setLabel(file, label, on) {
-		await this.app.fileManager.processFrontMatter(file, fm => {
+		await this.editProperties(file, fm => {
 			const tags = (Array.isArray(fm.tags) ? fm.tags : typeof fm.tags === "string" ? fm.tags.split(/[,\s]+/) : [])
 				.map(t => String(t).replace(/^#/, "")).filter(Boolean);
 			const rest = tags.filter(t => t.toLowerCase() !== label.toLowerCase());
@@ -3545,7 +3631,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			// The label may also be written in the text (#label): remove it there too.
 			const escaped = label.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 			const tag = new RegExp(`(^|[ \\t])#${escaped}(?=\\s|$)`, "gi");
-			await this.app.vault.process(file, text => {
+			await this.editNote(file, text => {
 				const start = text.match(/^---\n[\s\S]*?\n---\n/)?.[0] ?? "";
 				return start + text.slice(start.length).split("\n").flatMap(line => {
 					if (!line.match(tag)) return [line];
@@ -3571,7 +3657,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 				await this.setLabel(file, from, false);
 				continue;
 			}
-			await this.app.fileManager.processFrontMatter(file, fm => {
+			await this.editProperties(file, fm => {
 				for (const key of ["tags", "tag"]) {
 					const value = fm[key];
 					if (value === undefined || value === null) continue;
@@ -3595,7 +3681,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 
 	// Keep's "Show checkboxes" / "Hide checkboxes": turn the note's lines into a checklist or back.
 	async setCheckboxes(file, on) {
-		await this.app.vault.process(file, text => {
+		await this.editNote(file, text => {
 			const start = text.match(/^---\n[\s\S]*?\n---\n/)?.[0] ?? "";
 			const lines = text.slice(start.length).split("\n").map(line => {
 				if (on) {
@@ -3829,7 +3915,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			new obsidian.Notice("Couldn't place the note there.");
 			return;
 		}
-		await this.app.fileManager.processFrontMatter(from, fm => {
+		await this.editProperties(from, fm => {
 			fm[ORDER_PROPERTY] = value;
 		});
 	}

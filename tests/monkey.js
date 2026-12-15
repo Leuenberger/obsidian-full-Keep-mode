@@ -52,7 +52,7 @@
 	// What's done, how often; r: random numbers that say where, so that it can be done again.
 	const DO = { click: 10, type: 9, enter: 9, shiftEnter: 3, rawBreak: 3, backspace: 6, del: 5, left: 3, right: 4, up: 3, down: 4, home: 2, end: 4,
 		tab: 4, shiftTab: 3, tick: 6, untick: 4, drag: 7, paste: 2, pasteLines: 3, undo: 3, redo: 1, deleteX: 2, deleteTicked: 1, editTicked: 2,
-		startOf: 5, endOf: 5, selectBackspace: 3, selectType: 2, selectEnter: 2, selectCut: 1, swipe: 3 };
+		startOf: 5, endOf: 5, selectBackspace: 3, selectType: 2, selectEnter: 2, selectCut: 1, swipe: 3, props: 4, pasteTop: 1 };
 	const KINDS = Object.entries(DO).flatMap(([kind, weight]) => Array(weight).fill(kind));
 
 	function episode(seed, corpus) {
@@ -200,6 +200,33 @@
 			}
 			case "selectType": if (!select()) return null; cm.dispatch(cm.state.replaceSelection("Q"), { userEvent: "input.type" }); return { what: "selectType", brings: "Q" };
 			case "selectEnter": if (!select()) return null; press(cm, "Enter"); return { what: "selectDelete" };
+			case "props": {
+				// The title, colour, a label or the pin changed while typing (what's typed not saved yet).
+				const p = plugin();
+				const view = getView();
+				const file = view.file;
+				// (Typing over a selection replaces it: the cursor alone here, so what's lost is lost.)
+				if (!state.selection.main.empty) cm.dispatch({ selection: { anchor: state.selection.main.head }, userEvent: "select" });
+				cm.dispatch(cm.state.replaceSelection("Q"), { userEvent: "input.type", scrollIntoView: true });
+				const between = cm.state.doc.toString(); // (Undo can come back to it)
+				const change = [
+					() => p.setTitle(file, at(["Monkey?", "Monkey*", ""], action.b)), // (titles whose file name stays "Monkey")
+					() => p.setColor(file, action.b < 0.5 ? "red" : null),
+					() => p.setLabel(file, "Lbl", action.b < 0.5),
+					() => p.togglePin(view),
+				][Math.floor(action.c * 4)];
+				const done = change();
+				if (action.d < 0.5) await sleep(Math.round(action.d * 60));
+				const now = cmOf();
+				now.dispatch(now.state.replaceSelection("R"), { userEvent: "input.type", scrollIntoView: true });
+				await done;
+				return { what: "props", brings: "QR", between };
+			}
+			case "pasteTop": {
+				// Text that comes in at the very start (dropped there, or pasted with the cursor there).
+				cm.dispatch({ changes: { from: 0, insert: "P0\n" }, userEvent: "input.paste" });
+				return { what: "pasteTop", brings: "P0" };
+			}
 		}
 		return null;
 	}
@@ -207,6 +234,8 @@
 	// ----- the rules ---------------------------------------------------------------------------
 
 	const letters = text => text.replace(/^([ \t]*[-*+] )\[.\]/gm, "$1").replace(/[^\p{L}\p{N}]/gu, "");
+	// A note's text without its properties.
+	const bodyOf = text => (text.startsWith("---\n") && text.indexOf("\n---\n", 3) > 0 ? text.slice(text.indexOf("\n---\n", 3) + 5) : text);
 	const bag = text => [...letters(text)].sort().join("");
 	// Letters of `a` that `b` hasn't got.
 	const missing = (a, b) => {
@@ -374,8 +403,18 @@
 					if (did.key === "left" && after.head >= before.head && !first && b.hiddenLines.size === 0) return "Left doesn't move the cursor back";
 				}
 				return null;
-			case "undo":
-				return past.includes(after.text) ? null : "undo made a note that never was";
+			case "undo": // (the properties aren't the text: changing them isn't undone with it)
+				return past.some(text => bodyOf(text) === bodyOf(after.text)) ? null : "undo made a note that never was";
+			case "props": case "pasteTop": {
+				// The properties stay the first thing in the note, whole; nothing typed is lost or lands in them.
+				const was = bodyOf(before.text), now = bodyOf(after.text);
+				if (did.what === "pasteTop" && before.bodyStart && after.text.slice(0, after.bodyStart) !== before.text.slice(0, before.bodyStart)) return `text that came in at the very start went into the properties`;
+				if (missing(was + brings, now)) return `${did.what === "props" ? "changing the properties while typing" : "text at the very start"} lost "${missing(was + brings, now)}"`;
+				if (missing(now, was + brings)) return `${did.what === "props" ? "changing the properties while typing" : "text at the very start"} brought "${missing(now, was + brings)}"`;
+				if (/^(?:keep_\w+|tags):/m.test(now) && !/^(?:keep_\w+|tags):/m.test(was)) return "properties ended up in the note's text";
+				if (/\S---$/m.test(now) && !/\S---$/m.test(was)) return "text got glued to a \"---\"";
+				return null;
+			}
 			case "tick":
 				if (gone || come) return `ticking changed the text (lost "${gone}", new "${come}")`;
 				if (a.items.length !== b.items.length) return "ticking changed the number of items";
@@ -468,10 +507,19 @@
 			const after = note();
 			trace.push(`${action.kind} ${after.head} ${after.text}`);
 			if (errors.length) return fail(`error: ${errors[0]}`, action, before, after, did);
+			// Whatever it was: the properties stay the first thing in the note, unchanged (unless
+			// they were what was changed), and the cursor is never in them.
+			// (Undo takes back a change of the properties too, like any other.)
+			const properties = before.text.slice(0, before.bodyStart);
+			if (properties && !["props", "undo"].includes(did?.what) && !after.text.startsWith(properties)) return fail(`${action.kind} changed the properties or put something in front of them`, action, before, after, did);
+			const propertyLines = text => /^(?:keep_\w+|tags):/m.test(bodyOf(text)) || /\S---$/m.test(text);
+			if (propertyLines(after.text) && !propertyLines(before.text)) return fail(`after ${action.kind} the properties are broken (in the text, or glued to it)`, action, before, after, did);
+			if (after.bodyStart && after.head < after.bodyStart) return fail(`after ${action.kind} the cursor is in the properties`, action, before, after, did);
 			if (did) {
 				const wrong = known(broke(did, before, after, ep.settings, past));
 				if (wrong) return fail(wrong, action, before, after, did);
 			}
+			if (did?.between) past.push(did.between);
 			past.push(after.text);
 			if (look) {
 				cm = cmOf();
@@ -481,9 +529,10 @@
 			}
 		}
 		// Undone step by step, the note is what it was.
+		// (Its properties aren't undone with the text: a pin or colour stays.)
 		const editor = getView().editor;
-		for (let k = 0; k < 80 && cmOf().state.doc.toString() !== start; k++) editor.undo();
-		if (cmOf().state.doc.toString() !== start) return fail("undoing everything doesn't bring the note back", { kind: "undo all" }, { text: start }, note());
+		for (let k = 0; k < 80 && bodyOf(cmOf().state.doc.toString()) !== bodyOf(start); k++) editor.undo();
+		if (bodyOf(cmOf().state.doc.toString()) !== bodyOf(start)) return fail("undoing everything doesn't bring the note back", { kind: "undo all" }, { text: start }, note());
 		return { trace };
 	}
 

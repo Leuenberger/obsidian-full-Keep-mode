@@ -7,11 +7,13 @@ Before each release: what does this build show differently than the last one?
 Runs lists.js (needs Chrome, no Node, no Obsidian; opens no window) on tricky and random
 notes, then on every note of the vault: reading only, nothing leaves the computer. Lists
 each note whose card or open list looks different than with the last release. Every one of
-them must be meant; none when the release isn't about what notes show.
+them must be meant; none when the release isn't about what notes show. Also lists notes
+whose file is broken (e.g. properties that aren't at the top any more).
 """
 import html
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,24 @@ try {
 } catch (e) { out.error = e.stack; }
 document.getElementById('out').textContent = JSON.stringify(out);
 """
+
+
+# A block of properties that isn't at the very top (or whose "---" got text glued to it):
+# Obsidian doesn't read it as properties, and shows it as big text in the note.
+PROPERTIES_IN_TEXT = re.compile(r"(?m)^.*---\n(?:(?:keep_\w+|tags|aliases|cssclasses):.*\n(?:  - .*\n)*)+(?:---|\.\.\.)$")
+
+
+def broken(text):
+    """What's wrong with a note's file itself, or None."""
+    body = text
+    if text.startswith("---\n"):
+        end = re.search(r"(?m)^(?:---|\.\.\.)$", text[4:])
+        if not end:
+            return "its properties have no end"
+        body = text[4 + end.end():]
+    if PROPERTIES_IN_TEXT.search(body):
+        return "properties in its text, not at the top"
+    return None
 
 
 def git(*args):
@@ -77,7 +97,12 @@ def main():
     print(f"Look different than with {tag}: {len(out['changed'])} (each must be meant)")
     for path, parts, before, now in out["changed"][:30]:
         print("       ", path, "-", ", ".join(parts), f"(ticked on the card/in the note: {before} -> {now})")
-    sys.exit(1 if out["problems"] or out["wrong"] else 0)
+    # Notes that something (the plugin, a script, a sync) left broken.
+    hurt = [(path, what) for path, text in notes.items() if (what := broken(text))]
+    print(f"Notes left broken: {len(hurt)}")
+    for path, what in hurt[:20]:
+        print("  FAIL ", path, "-", what)
+    sys.exit(1 if out["problems"] or out["wrong"] or hurt else 0)
 
 
 if __name__ == "__main__":

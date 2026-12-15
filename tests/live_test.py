@@ -673,6 +673,49 @@ def main():
         got = then(shop, "Bread", lambda: (key("a", 65, 2), key("Backspace", 8)))
         check("…and select all, then Backspace: the ticked item stays, in the ticked section", got == "\n- [x] Eggs", repr(got))
 
+        # The properties stay the first thing in a note, whole, whatever comes in and when
+        # (a new note's title made them come in under the cursor: the text typed next landed
+        # in front of them, or was lost).
+        def titled(how, delay):
+            return ob.js(PRELUDE + f"""const p = app.plugins.plugins['full-keep-mode'];
+                await p.newNote(); await wait(1200);
+                const m = [...p.openNotes].pop(); const view = m.leaf.view; const cm = view.editor.cm; const file = view.file;
+                const el = view.contentEl.querySelector('.fkm-title');
+                el.focus(); el.textContent = 'Live title {how}';
+                el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', bubbles: true, cancelable: true }})); el.blur();
+                await wait({delay});
+                if ({json.dumps(how)} === 'paste') {{
+                    const data = new DataTransfer(); data.setData('text/plain', 'One\\nTwo');
+                    cm.contentDOM.dispatchEvent(new ClipboardEvent('paste', {{ clipboardData: data, bubbles: true, cancelable: true }}));
+                }} else cm.dispatch(cm.state.replaceSelection('Typed'), {{ userEvent: 'input.type' }});
+                await wait(2500); m.close(); await wait(600);
+                const text = await app.vault.read(file); await app.vault.trash(file, true); return text;""")
+        got = titled("type", 0)
+        check("a new note's title, then typing right away: all of it under the properties", got == "---\nkeep_title: Live title type\n---\nTyped", repr(got))
+        got = titled("paste", 300)
+        check("…and pasting a moment later", got == "---\nkeep_title: Live title paste\n---\nOne\nTwo", repr(got))
+        open_note("props while typing", "- [ ] A\n")
+        got = ob.js(PRELUDE + """const p = app.plugins.plugins['full-keep-mode']; const view = window.__tcLeaf.view; const cm = view.editor.cm; cm.focus();
+            cm.dispatch({ selection: { anchor: cm.state.doc.line(1).to } }); cm.dispatch(cm.state.replaceSelection('B'), { userEvent: 'input.type' });
+            await p.setColor(view.file, 'red'); cm.dispatch(cm.state.replaceSelection('C'), { userEvent: 'input.type' });
+            await wait(2500); return { editor: cm.state.doc.toString(), disk: await app.vault.read(view.file) };""")
+        check("a colour given while typing: the properties come first, nothing typed is lost",
+              got["editor"] == got["disk"] == "---\nkeep_color: red\n---\n- [ ] ABC\n", got)
+        got = then("---\nkeep_title: T\n---\nText\n", "Text", lambda: key("Backspace", 8), start=True)
+        check("Backspace at the very start of the text leaves the properties whole", got == "---\nkeep_title: T\n---\nText\n", repr(got))
+        open_note("text at the start", "---\nkeep_title: T\n---\nText\n")
+        got = ob.js(PRELUDE + """const cm = window.__tcLeaf.view.editor.cm;
+            cm.dispatch({ changes: { from: 0, insert: 'Dropped ' }, userEvent: 'input.drop' }); await wait(200); return cm.state.doc.toString();""")
+        check("text dropped at the very start goes under the properties", got == "---\nkeep_title: T\n---\nDropped Text\n", repr(got))
+        open_note("undo after pin", "- [ ] A\n- [ ] B")
+        got = ob.js(PRELUDE + """const p = app.plugins.plugins['full-keep-mode']; const view = window.__tcLeaf.view; const cm = view.editor.cm; cm.focus();
+            cm.dispatch({ changes: { from: 0, to: 7, insert: '- [ ] A2' }, userEvent: 'input' });
+            await p.togglePin(view); await wait(300); const steps = [];
+            for (let k = 0; k < 2; k++) { view.editor.undo(); await wait(150); steps.push(cm.state.doc.toString()); }
+            return steps;""")
+        check("Undo after pinning takes back the pin, then the edit before it - nothing garbled",
+              got == ["- [ ] A2\n- [ ] B", "- [ ] A\n- [ ] B"], got)
+
         # Keep's x: on the item being edited, deletes it with its sub-items; Undo brings it back.
         open_note("delete x", "- [ ] A\n- [ ] B\n\t- [ ] B1\n\t\tmore of B1\n- [ ] C\n")
         x = ob.js(PRELUDE + """const cm = window.__tcLeaf.view.editor.cm; cm.focus();
