@@ -2658,13 +2658,28 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		return title.normalize("NFC").replace(/[\\/:*?"<>|#^[\]]/g, "").replace(/\s+/g, " ").trim();
 	}
 
+	// The file name for a title - one rule for every name the plugin gives a note (an
+	// import, a title typed): safeName's, no dots in front (a hidden file), and short enough
+	// for every system (80 characters and 180 bytes at most, cut at a word: longer ones break
+	// on phones and Windows). The whole title always stays the note's Keep title.
+	nameFor(title) {
+		let name = this.safeName(title).replace(/^\.+/, "").trim();
+		const fits = s => s.length <= 80 && new TextEncoder().encode(s).length <= 180;
+		if (fits(name)) return name;
+		const chars = [...name];
+		while (chars.length && !fits(chars.join(""))) chars.pop();
+		const cut = chars.join("");
+		name = (cut.replace(/\s+\S*$/, "") || cut).trim();
+		return name;
+	}
+
 	async setTitle(file, text) {
 		const title = text.replace(/\s+/g, " ").trim();
 		if (!file || title === this.titleOf(file)) return;
 		await this.editProperties(file, fm => {
 			fm[TITLE_PROPERTY] = title; // "" = no title (the file keeps its name)
 		});
-		const name = this.safeName(title);
+		const name = this.nameFor(title);
 		if (name && name !== file.basename) {
 			const path = obsidian.normalizePath(`${file.parent?.path ?? ""}/${name}.md`);
 			if (!this.app.vault.getAbstractFileByPath(path)) {
@@ -4030,11 +4045,8 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	// The note's file name: its title, else the start of its text.
 	keepFileName(note, taken) {
 		const firstLine = (note.text || note.items?.[0]?.text || "").split("\n")[0];
-		let base = this.safeName((note.title ?? "").trim()) || this.safeName(firstLine).slice(0, 40).trim() || "Untitled";
-		base = base.replace(/^\.+/, "").trim() || "Untitled";
-		// Long titles make file paths too long for some systems; the full title stays the
-		// note's Keep title.
-		if (base.length > 80) base = (base.slice(0, 80).replace(/\s+\S*$/, "") || base.slice(0, 80)).trim();
+		// (A name cut short: the full title stays the note's Keep title, see keepMarkdown.)
+		const base = this.nameFor((note.title ?? "").trim()) || this.nameFor(this.safeName(firstLine).slice(0, 40)) || "Untitled";
 		let name = base;
 		for (let i = 2; taken(name); i++) name = `${base} ${i}`;
 		return name;

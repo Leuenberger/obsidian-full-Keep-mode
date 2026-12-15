@@ -946,6 +946,40 @@ def main():
         check("Takeout: older exports too, and images Takeout names .jpeg where the note says .jpg",
               old == {"imported": 1, "files": 1, "missing": 0, "embeds": True}, old)
 
+        # Nothing of a Keep note gets lost on the way in (both happened in an earlier migration,
+        # by other means): a title longer than a file name can be stays whole as the note's
+        # title; a last line of hashtags (a Lean command) is text, no label.
+        long_title = ("Universal AI (AIXI) Community Hub / BookClub Zoom: https://turing-uk.zoom.us/j/5141752978 or "
+                      "https://example.org/a-much-longer-link-that-goes-on and on, so that no file name could ever hold all of it ✓")
+        whole = {"format": "full-keep-mode-export", "version": 1, "notes": [
+            {"id": "L", "type": "note", "title": long_title, "text": "Hub", "items": [], "order": 2, "color": "DEFAULT", "pinned": False,
+             "archived": False, "trashed": False, "labels": [], "created": None, "edited": None, "links": [], "media": []},
+            {"id": "P", "type": "note", "title": "Lean Language", "text": "run\n#eval\n#print", "items": [], "order": 1, "color": "DEFAULT",
+             "pinned": False, "archived": True, "trashed": False, "labels": [], "created": None, "edited": None, "links": [], "media": []}]}
+        got = ob.js(PRELUDE + f"""
+            const p = app.plugins.plugins['full-keep-mode'];
+            const json = {json.dumps(json.dumps(whole))};
+            const importedBefore = p.settings.importedAt;
+            await p.importKeep({{ files: [{{ path: 'keep-export/notes.json', name: 'notes.json', text: async () => json, bytes: async () => new ArrayBuffer(0) }}] }}, FOLDER + '/whole');
+            p.settings.importedAt = importedBefore; await p.saveSharedSettings(); await wait(1500);
+            const out = [];
+            for (const f of app.vault.getMarkdownFiles().filter(f => f.path.startsWith(FOLDER + '/whole/')))
+                out.push({{ name: f.basename, title: p.titleOf(f), labels: p.labelsOf(f), text: await app.vault.read(f) }});
+            return out;""")
+        long = next((f for f in got if f["title"].startswith("Universal")), {})
+        check("a Keep title too long for a file name stays whole as the note's title (only the name is cut short)",
+              long.get("title") == long_title and 0 < len(long.get("name", "")) <= 80, long)
+        lean = next((f for f in got if f["name"] == "Lean Language"), {})
+        check("a Keep note ending in a hashtag (#print) keeps it as text: no label Keep didn't have",
+              lean.get("labels") == [], lean)
+        check("…and the line is still there (written \\#print: shown as #print, read as no tag)", lean.get("text", "").endswith("\\#eval\n\\#print\n"), lean)
+        open_note("long title", "text\n")
+        got = ob.js(PRELUDE + f"""const p = app.plugins.plugins['full-keep-mode']; const view = window.__tcLeaf.view;
+            await p.setTitle(view.file, {json.dumps(long_title)}); await wait(800);
+            return {{ name: view.file.basename, title: p.titleOf(view.file) }};""")
+        check("a long title typed in stays whole; the file name is cut to fit every system (phones, Windows)",
+              got["title"] == long_title and 0 < len(got["name"]) <= 80, got)
+
         # Every imported note can be found by a link, whatever its Keep title: no spaces at the
         # start or end of a name, nothing links read as their own syntax (# ^ | [ ]), accented
         # letters stored one way, no two notes with names that only differ in those.
