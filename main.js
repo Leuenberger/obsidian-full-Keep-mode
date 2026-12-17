@@ -1703,6 +1703,20 @@ function checklistExtension(plugin) {
 				|| update.transactions.some(tr => tr.effects.some(e => e.is(refreshEffect)))) {
 				this.measure(update.view);
 			}
+			// A note loaded (the pop-up's editors load note after note): Obsidian draws its lists a
+			// little later, so measure again then, as when the editor was made.
+			const loaded = tr => {
+				let whole = false;
+				tr.changes.iterChangedRanges((fromA, toA) => {
+					if (fromA === 0 && toA === tr.startState.doc.length) whole = true;
+				});
+				return whole;
+			};
+			if (update.docChanged && update.transactions.some(loaded)) this.measureSoon(update.view);
+		}
+		measureSoon(view) {
+			this.timers.forEach(clearTimeout);
+			this.timers = [250, 1000].map(ms => setTimeout(() => this.measure(view), ms));
 		}
 		destroy() {
 			this.timers.forEach(clearTimeout);
@@ -1730,6 +1744,11 @@ function checklistExtension(plugin) {
 			});
 		}
 		read(v) {
+			// Nothing to measure while the editor isn't drawn (the pop-up's editors wait out of
+			// sight with their notes loaded): everything measures 0 there, and a 0 kept put the
+			// wrapped lines at the edge once the note was shown. It measures again when shown.
+			const area = v.contentDOM.getBoundingClientRect();
+			if (!v.dom.isConnected || area.width < 1 || area.height < 1) return { gripShift: null, gripWidth: null };
 			const unit = indentUnit(app);
 			const doc = v.state.doc;
 			const ranges = v.state.selection.ranges;
@@ -1785,11 +1804,18 @@ function checklistExtension(plugin) {
 				gripShift = Math.round(boxRect.left + boxRect.width / 2 - step - gripWidth / 2 - natural);
 			}
 			for (const block of findBlocks(doc, unit)) {
-				for (const item of block.items) {
+				// Only items drawn in the list: a ticked one out of sight (in the ticked section) has
+				// no line of its own to measure - measured anyway, it set a wrong value for its level,
+				// and the wrapped lines of the items shown went to the edge.
+				const hidden = tickedLayout(block.items, settings()).hidden;
+				block.items.forEach((item, index) => {
+					if (hidden.has(index)) return;
 					const depth = Math.min(item.depth, MAX_STYLED_DEPTH);
 					const head = doc.line(item.line);
-					if (head.to < v.viewport.from || head.from > v.viewport.to) continue;
-					if (hangs[depth] === undefined && (!touched(head) || (live && this.values[depth] === undefined)) && /^\S/.test(item.text)) {
+					if (head.to < v.viewport.from || head.from > v.viewport.to) return;
+					// (The item with the cursor too, where the checkbox is drawn all the same: skipped,
+					// a value measured before Obsidian had finished drawing stayed for its level.)
+					if (hangs[depth] === undefined && (!touched(head) || live) && /^\S/.test(item.text)) {
 						const headEl = lineElAt(head.from);
 						const x = headEl && letterX(head.from + textOffset(head.text), headEl);
 						if (typeof x === "number") hangs[depth] = Math.round(x * 100) / 100; // sub-pixel: the em-based measures give fractions
@@ -1803,7 +1829,7 @@ function checklistExtension(plugin) {
 							break;
 						}
 					}
-				}
+				});
 			}
 			const found = { gripShift, gripWidth };
 			for (const [depth, hang] of Object.entries(hangs)) {
@@ -2679,8 +2705,12 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		await this.editProperties(file, fm => {
 			fm[TITLE_PROPERTY] = title; // "" = no title (the file keeps its name)
 		});
+		// The file gets its name from the note's first title only (a new note, still "Untitled"),
+		// never again after: renamed, a note another device has edits of that haven't synced yet
+		// comes back there under its old name - two notes, each edited on its own (Obsidian Sync
+		// keeps a changed file over another device's rename). Later titles are the Keep title.
 		const name = this.nameFor(title);
-		if (name && name !== file.basename) {
+		if (name && name !== file.basename && this.placeholderName(file.basename)) {
 			const path = obsidian.normalizePath(`${file.parent?.path ?? ""}/${name}.md`);
 			if (!this.app.vault.getAbstractFileByPath(path)) {
 				this.renamingForTitle = path;
@@ -3506,9 +3536,15 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		if (typeof title === "string" && title.trim()) return title.trim();
 		if (title === "" || title === null && TITLE_PROPERTY in fm) return ""; // an untitled Keep note
 		const name = file.basename.trim();
-		if (/^\d{4}-\d\d-\d\d \d{6}-\d{6} \d{4}$/.test(name)) return "";
-		if (/^(Untitled|Unbenannt|Sans titre|Sin título|Senza titolo|Naamloos)( \d+)?$/i.test(name)) return "";
-		return name;
+		return this.placeholderName(name) ? "" : name;
+	}
+
+	// A name Obsidian or Keep's import gives a note that has none ("Untitled 2",
+	// "2021-07-03 202024-633000 0000"): not a name of its own.
+	placeholderName(name) {
+		name = name.trim();
+		return /^\d{4}-\d\d-\d\d \d{6}-\d{6} \d{4}$/.test(name)
+			|| /^(Untitled|Unbenannt|Sans titre|Sin título|Senza titolo|Naamloos)( \d+)?$/i.test(name);
 	}
 
 	// Until 2.5.26 a ticked item was moved to the end of the list, and where it had been was

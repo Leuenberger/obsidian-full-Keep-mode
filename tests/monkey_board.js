@@ -54,6 +54,9 @@
 		const shows = m.leaf.view.editor.cm.state.doc.toString();
 		const is = await app.vault.read(file);
 		if (shows !== is) return `the note opened shows other text than its file`;
+		// Drawn right from the start (the pop-up's editor had the note loaded out of sight).
+		const hang = window.__monkey.hangs(m.leaf.view.editor.cm);
+		if (hang) return `the note opened: ${hang}`;
 		return null;
 	}
 	async function close() {
@@ -83,7 +86,9 @@
 		return lines.join("\n");
 	}
 
-	const DO = { look: 4, type: 6, tickOpen: 4, tickCard: 6, pin: 2, color: 2, outside: 4, outsideOpen: 4, switch: 3, drag: 3, search: 2, newNote: 2, tab: 1, rename: 1, newTitled: 3, propsTyping: 3 };
+	const DO = { look: 4, type: 6, tickOpen: 4, tickCard: 6, pin: 2, color: 2, outside: 4, outsideOpen: 4, switch: 3, drag: 3, search: 2, newNote: 2, tab: 1, rename: 1, newTitled: 3, propsTyping: 3,
+		retitle: 2, outsideRename: 2, outsideDelete: 1 };
+	const gone = new Set(); // notes another device renamed away or deleted: they never come back here
 	// A note's text: its properties first and whole, nothing glued to a "---" ("" if not).
 	const broken = text => {
 		if (/^(?:keep_\w+|tags):/m.test(text.replace(/^---\n[\s\S]*?\n---\n/, ""))) return "properties ended up in the note's text";
@@ -106,6 +111,7 @@
 			for (const f of all) if (!but.includes(f) && (await app.vault.read(f)) !== before.get(f.path)) return `${kind}: another note changed`;
 			return null;
 		};
+		for (const path of gone) if (await app.vault.adapter.exists(path)) return `a note renamed or deleted on another device came back (${path})`;
 		switch (kind) {
 			case "look": return await open(file) ?? await close() ?? await untouched();
 			case "type": {
@@ -247,6 +253,37 @@
 				if (!text.slice(text.indexOf("\n---\n") + 5).replace(/^- \[ \] /, "").startsWith(typed.split("\n")[0])) return `what's typed in a new note right after its title isn't right under the properties (${JSON.stringify(text.slice(0, 90))})`;
 				return broken(text) || await untouched();
 			}
+			case "retitle": {
+				// A new title for a note with a name: the note keeps its file (renamed, the same note
+				// edited on another device before it synced came back as a second note).
+				const path = file.path;
+				const wrong = await open(file);
+				if (wrong) return wrong;
+				const title = `Title ${Math.floor(r() * 1e6)}/${Math.floor(r() * 100)}`;
+				await p.setTitle(file, title);
+				await sleep(400);
+				if (file.path !== path) return `a new title renamed the note (${path} -> ${file.path})`;
+				if (p.titleOf(file) !== title) return "a new title isn't the note's title";
+				return await close() ?? await untouched(file);
+			}
+			case "outsideRename": case "outsideDelete": {
+				// Another device renamed or deleted it (Obsidian Sync does it underneath), maybe while
+				// its note waited in the pop-up's editors; afterwards they're used for other notes.
+				const wrong = r() < 0.5 ? await open(file) ?? await close() : null;
+				if (wrong) return wrong;
+				const path = file.path;
+				if (kind === "outsideRename") await app.vault.adapter.rename(path, `${F}/Card ${Math.floor(r() * 1e6)}.md`);
+				else await app.vault.adapter.remove(path);
+				gone.add(path);
+				await sleep(1200);
+				for (const f of files().slice(0, 4)) {
+					const w = await open(f) ?? await close();
+					if (w) return w;
+				}
+				if (kind === "outsideDelete") await app.vault.create(`${F}/Card ${Math.floor(r() * 1e6)}.md`, withOrder(note(r))); // (enough cards)
+				await sleep(600);
+				return await app.vault.adapter.exists(path) ? `a note ${kind === "outsideRename" ? "renamed" : "deleted"} on another device came back` : null;
+			}
 			case "propsTyping": {
 				// The note's colour, pin or a label changed while what's typed isn't saved yet.
 				const wrong = await open(file);
@@ -269,6 +306,7 @@
 
 	window.__monkeyBoard = {
 		async open(base, notes = 7) {
+			gone.clear(); // (the cards are made anew)
 			if (!app.vault.getAbstractFileByPath(F)) await app.vault.createFolder(F);
 			for (const f of files()) await app.vault.trash(f, true);
 			for (let k = 1; k <= notes; k++) await app.vault.create(`${F}/Card ${k}.md`, withOrder(window.__monkey.episode(k * 77).text.replace(/^---\n[\s\S]*?\n---\n/, "")));

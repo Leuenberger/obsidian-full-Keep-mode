@@ -265,6 +265,9 @@ def main():
             await app.plugins.plugins["full-keep-mode"].openNoteOnBoard(f); await wait(2500);""")
         lt.check("the note opens in the phone pop-up", js("return document.body.hasClass('is-phone') && !!document.querySelector('.fkm-note-modal .cm-line');"))
         reset()
+        got = lt.popup_wraps()
+        lt.check("a note opened in the pop-up: wrapped lines start under the item's text right away (also when the items above are ticked)",
+                 got == {"Wed": 0, "Setup": 0}, got)
 
         print("Keep's measures")
         m = js(CM + """const modal = document.querySelector('.fkm-note-modal');

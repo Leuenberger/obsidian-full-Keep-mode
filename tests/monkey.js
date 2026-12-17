@@ -114,7 +114,9 @@
 		const select = () => {
 			const other = at(rows, action.c);
 			const from = random(row);
-			const to = other.line.from + startOf(other.line.text) + Math.round(action.d * (other.line.length - startOf(other.line.text)));
+			// (Like a tap, a selection's end is never in the middle of marks out of sight: a finger
+			// can't put it there.)
+			const to = tappable(other.line, other.line.from + startOf(other.line.text) + Math.round(action.d * (other.line.length - startOf(other.line.text))));
 			cm.focus();
 			cm.dispatch({ selection: { anchor: from, head: to }, userEvent: "select.pointer" });
 			const sel = cm.state.selection.main;
@@ -321,6 +323,31 @@
 		return { line: (n.closest ? n.closest(".cm-line") : null), x: !next ? null : next.nodeType === 3 ? (next.length ? left(next, 0) : null) : next.getBoundingClientRect().left };
 	};
 
+	// An item's text that wraps goes on right under where it starts (not at the edge, not under
+	// the checkbox) - what's wrong, or null.
+	function hangs(cm) {
+		for (const line of cm.contentDOM.querySelectorAll(".cm-line.fkm-item.fkm-task")) {
+			const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+			let node, first = null;
+			while ((node = walker.nextNode())) {
+				if (node.parentElement.closest(".fkm-prefix, .cm-widgetBuffer, .fkm-gap")) continue; // (the checkbox, the space after it)
+				const i = node.textContent.search(/\S/);
+				if (i === 0) { first = [node, i]; break; }
+				if (node.textContent.length) break; // (text starting with spaces: lined up by the other items)
+			}
+			if (!first || /[֐-ࣿ]/.test(line.textContent)) continue;
+			const range = document.createRange();
+			range.setStart(first[0], first[1]);
+			range.setEnd(line, line.childNodes.length);
+			const rects = [...range.getClientRects()].filter(r => r.width > 1);
+			if (rects.length < 2) continue;
+			const wrapped = rects.filter(r => r.top > rects[0].top + 4);
+			const left = wrapped.length ? Math.min(...wrapped.map(r => r.left)) : null;
+			if (left !== null && left < rects[0].left - 2) return `the wrapped lines of "${line.textContent.trim().slice(0, 24)}" start at ${Math.round(left)}, not under its text (${Math.round(rects[0].left)})`;
+		}
+		return null;
+	}
+
 	// How the editor looks: the first thing wrong with it, or null.
 	function looks(cm, settings) {
 		const doc = cm.state.doc;
@@ -358,6 +385,10 @@
 		}
 		for (const [name, map] of [["checkboxes", boxes], ["texts", texts]]) {
 			for (const [depth, xs] of map) if (depth < 5 && Math.max(...xs) - Math.min(...xs) > 1.6) return `${name} of level ${depth} aren't lined up (${[...new Set(xs.map(Math.round))].join(", ")})`;
+		}
+		if (settings.alignExtraLines) {
+			const wrong = hangs(cm);
+			if (wrong) return wrong;
 		}
 		const tops = rows.map(x => x.el.getBoundingClientRect());
 		for (let i = 1; i < tops.length; i++) if (tops[i].top < tops[i - 1].bottom - 1.5) return `lines ${rows[i - 1].line.number} and ${rows[i].line.number} overlap`;
@@ -626,6 +657,7 @@
 		},
 		replay: async ep => play(ep),
 		episode,
+		hangs,
 	};
 	return true;
 })();

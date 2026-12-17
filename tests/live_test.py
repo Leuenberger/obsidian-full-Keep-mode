@@ -204,6 +204,29 @@ def undo():
     ob.js(PRELUDE + "window.__tcLeaf.view.editor.undo(); await wait(400);")
 
 
+# A note opened in the pop-up (its editor had it loaded out of sight): how far right of where
+# an item's text starts its wrapped lines start (0: right under it).
+def popup_wraps():
+    return ob.js(PRELUDE + r"""if (!app.vault.getAbstractFileByPath(FOLDER)) await app.vault.createFolder(FOLDER);
+        const text = '---\nkeep_title: Wraps\n---\n' + Array.from({ length: 30 }, (_, i) => '- [x] Day ' + i + '\n\t- [x] thing ' + i + '\n').join('')
+            + '- [ ] Wed Dec 16th: gym day, full Lean day, let us get all the lean stuff cleared up for now, and some more words to wrap\n'
+            + '\t- [ ] Setup remote control within claude within codespaces. Also note that in the manual and more\n';
+        const path = FOLDER + '/Wraps.md'; let f = app.vault.getAbstractFileByPath(path);
+        if (f) await app.vault.modify(f, text); else f = await app.vault.create(path, text);
+        const p = app.plugins.plugins['full-keep-mode'];
+        await p.openNoteOnBoard(f); await wait(700);
+        const m = [...p.openNotes].pop(); const cm = m.leaf.view.editor.cm; const out = {};
+        for (const word of ['Wed', 'Setup']) {
+            const line = [...cm.contentDOM.querySelectorAll('.cm-line')].find(l => l.textContent.includes(word));
+            const w = document.createTreeWalker(line, NodeFilter.SHOW_TEXT); let t; while ((t = w.nextNode()) && !t.textContent.includes(word));
+            const r = document.createRange(); r.setStart(t, t.textContent.indexOf(word)); r.setEnd(t, t.textContent.length);
+            const rects = [...r.getClientRects()].filter(x => x.width > 1);
+            out[word] = rects.length > 1 ? Math.round(Math.min(...rects.slice(1).map(x => x.left)) - rects[0].left) : 'no wrap';
+        }
+        m.close(); await wait(400); await app.vault.trash(f, true);
+        return out;""")
+
+
 HEAD = "Test list:\n\n\n"
 
 
@@ -875,7 +898,8 @@ def main():
             el.focus(); el.textContent = 'C/D list'; el.blur(); await wait(1200);
             const f = window.__tcLeaf.view.file;
             return { file: f.basename, title: app.metadataCache.getFileCache(f)?.frontmatter?.keep_title };""")
-        check("editing the title updates keep_title and renames the note", renamed == {"file": "CD list", "title": "C/D list"}, renamed)
+        check("editing the title updates keep_title; the note keeps its file (renamed, the same note edited on another device came back as a second note)",
+              renamed == {"file": "AB list", "title": "C/D list"}, renamed)
 
         print("Import from Google Keep")
         export = {
@@ -973,12 +997,19 @@ def main():
         check("a Keep note ending in a hashtag (#print) keeps it as text: no label Keep didn't have",
               lean.get("labels") == [], lean)
         check("…and the line is still there (written \\#print: shown as #print, read as no tag)", lean.get("text", "").endswith("\\#eval\n\\#print\n"), lean)
-        open_note("long title", "text\n")
+        open_note("Untitled 98", "text\n")
         got = ob.js(PRELUDE + f"""const p = app.plugins.plugins['full-keep-mode']; const view = window.__tcLeaf.view;
             await p.setTitle(view.file, {json.dumps(long_title)}); await wait(800);
             return {{ name: view.file.basename, title: p.titleOf(view.file) }};""")
-        check("a long title typed in stays whole; the file name is cut to fit every system (phones, Windows)",
-              got["title"] == long_title and 0 < len(got["name"]) <= 80, got)
+        check("a new note's long first title stays whole; the name it gets is cut to fit every system (phones, Windows)",
+              got["title"] == long_title and 0 < len(got["name"]) <= 80 and got["name"].startswith("Universal AI"), got)
+
+        # A note opened in the pop-up is drawn right from the start: the pop-up's editor had it
+        # loaded out of sight, measured nothing there, and the wrapped lines of the first item
+        # shown went to the edge (its first items ticked, out of sight).
+        got = popup_wraps()
+        check("a note opened in the pop-up: wrapped lines start under the item's text right away (also when the items above are ticked)",
+              got == {"Wed": 0, "Setup": 0}, got)
 
         # Every imported note can be found by a link, whatever its Keep title: no spaces at the
         # start or end of a name, nothing links read as their own syntax (# ^ | [ ]), accented
