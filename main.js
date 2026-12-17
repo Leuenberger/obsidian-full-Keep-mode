@@ -27,6 +27,7 @@ const obsidian = require("obsidian");
 const { EditorView, Decoration, WidgetType, ViewPlugin, keymap } = require("@codemirror/view");
 const { EditorState, EditorSelection, ChangeSet, StateField, StateEffect, Annotation, Prec, Transaction } = require("@codemirror/state");
 const { isolateHistory } = require("@codemirror/commands");
+const { syntaxTree } = require("@codemirror/language");
 
 const DEFAULT_SETTINGS = {
 	sinkTicked: true, // move ticked items below the divider
@@ -898,21 +899,22 @@ function checklistExtension(plugin) {
 	// The "N ticked items" divider and the ticked items, like Keep's: each can be unticked,
 	// edited (its text, a tap or click on it) and deleted (the x); faded copies of the
 	// unticked items they're under ("ghosts") show where they belong.
-	const shownText = md => md
+	// (`view`: the editor, for the note the links are in: they show their notes' titles, see linkTitle)
+	const shownText = (md, view) => md
 		.replace(/\[\[([^\]|]*)\|([^\]]*)\]\]/g, "$2")
-		.replace(/\[\[([^\]]*)\]\]/g, "$1")
+		.replace(/\[\[([^\]]*)\]\]/g, (m, name) => plugin.linkTitle(name, view?.state.field(obsidian.editorInfoField, false)?.file?.path ?? "") ?? name)
 		.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
 		.replace(/<\/?(?:b|i|u|s|strong|em|mark)>/g, "")
 		.replace(/(^|[^\\])(\*\*\*|\*\*|__|~~|==)/g, "$1")
 		.replace(/\\([!-/:-@[-`{-~])/g, "$1");
 	const rawText = row => [row.text, ...row.extra].join("\n");
-	const displayText = row => [row.text, ...row.extra].map(shownText).join("\n");
+	const displayText = (row, view) => [row.text, ...row.extra].map(md => shownText(md, view)).join("\n");
 	class TickedSection extends WidgetType {
 		constructor(count, groups) {
 			super();
 			this.count = count;
 			this.groups = groups;
-			this.key = JSON.stringify([count, groups]);
+			this.key = JSON.stringify([count, groups, plugin.titlesVersion]); // (a linked note's title shown in a row may have changed)
 			// The rows without their text: while a ticked item's text is being edited, the
 			// section stays as it is as long as this is the same.
 			this.shape = JSON.stringify(groups.map(rows => rows.map(r => [r.ghost, r.level, r.checked])));
@@ -948,7 +950,7 @@ function checklistExtension(plugin) {
 			for (let k = 0; k < row.level; k++) prefix.createSpan({ cls: "fkm-indent-step" });
 			const box = prefix.createSpan({ cls: "task-list-label fkm-checkbox" }).createEl("input", { type: "checkbox", cls: "task-list-item-checkbox" });
 			el.createSpan({ cls: "fkm-gap", text: " " });
-			const text = el.createSpan({ cls: "fkm-ghost-text", text: displayText(row) });
+			const text = el.createSpan({ cls: "fkm-ghost-text", text: displayText(row, view) });
 			if (row.ghost) {
 				box.disabled = true;
 				return;
@@ -975,7 +977,7 @@ function checklistExtension(plugin) {
 			});
 			text.addEventListener("blur", () => {
 				el.removeClass("is-editing");
-				text.textContent = displayText(el.fkmRow);
+				text.textContent = displayText(el.fkmRow, view);
 			});
 			text.addEventListener("keydown", event => {
 				// Enter ends the editing (Shift+Enter: a new line in the item, as in the list).
@@ -1015,7 +1017,7 @@ function checklistExtension(plugin) {
 			dom.querySelector(".fkm-ticked-label").setText(this.label());
 			els.forEach((el, i) => {
 				el.fkmRow = rows[i];
-				if (el !== editing) el.querySelector(".fkm-ghost-text").textContent = displayText(rows[i]);
+				if (el !== editing) el.querySelector(".fkm-ghost-text").textContent = displayText(rows[i], view);
 			});
 			return true;
 		}
@@ -1023,6 +1025,60 @@ function checklistExtension(plugin) {
 			return true;
 		}
 	}
+
+	// A link shows the note it leads to by its title (see linkTitle), drawn like the link it is
+	// and opening it - written as it is while the cursor is in it, to edit it.
+	class LinkTitleWidget extends WidgetType {
+		constructor(title, linktext) {
+			super();
+			this.title = title;
+			this.linktext = linktext;
+		}
+		eq(other) {
+			return other.title === this.title && other.linktext === this.linktext;
+		}
+		toDOM(view) {
+			const el = createSpan({ cls: "cm-hmd-internal-link fkm-link-title" });
+			el.createSpan({ cls: "cm-underline", text: this.title });
+			el.addEventListener("mousedown", event => event.preventDefault()); // (no cursor in it: it opens)
+			el.addEventListener("click", event => {
+				event.preventDefault();
+				const source = view.state.field(obsidian.editorInfoField, false)?.file?.path ?? "";
+				void plugin.app.workspace.openLinkText(this.linktext, source, obsidian.Keymap.isModEvent(event));
+			});
+			return el;
+		}
+		ignoreEvent() {
+			return true;
+		}
+	}
+	const linkTitles = ViewPlugin.fromClass(class {
+		constructor(view) {
+			this.decorations = this.build(view);
+		}
+		update(update) {
+			if (update.docChanged || update.selectionSet || update.viewportChanged
+				|| update.transactions.some(tr => tr.effects.some(e => e.is(refreshEffect)))) this.decorations = this.build(update.view);
+		}
+		build(view) {
+			const { state } = view;
+			if (!livePreview(state) || !enabledFor(state) || !plugin.settings.keepTitles) return Decoration.none;
+			const source = state.field(obsidian.editorInfoField, false)?.file?.path ?? "";
+			const tree = syntaxTree(state);
+			const decos = [];
+			for (const { from, to } of view.visibleRanges) {
+				for (const m of state.doc.sliceString(from, to).matchAll(/(!?)\[\[([^\]\n|#^]+)\]\]/g)) {
+					const start = from + m.index;
+					const end = start + m[0].length;
+					if (m[1] || state.selection.ranges.some(r => r.from <= end && r.to >= start)) continue; // (an embed; the cursor in it)
+					if (!tree.resolveInner(start + 2, 1).name.includes("hmd-internal-link")) continue; // (in code, say)
+					const title = plugin.linkTitle(m[2], source);
+					if (title) decos.push(Decoration.replace({ widget: new LinkTitleWidget(title, m[2]) }).range(start + 2, end - 2));
+				}
+			}
+			return Decoration.set(decos, true);
+		}
+	}, { decorations: v => v.decorations });
 
 	// Live Preview (true) or Source mode (false, where the raw "- [ ]" stays).
 	const livePreview = state => (obsidian.editorLivePreviewField ? state.field(obsidian.editorLivePreviewField, false) !== false : true);
@@ -2061,7 +2117,7 @@ function checklistExtension(plugin) {
 		}
 	});
 
-	return [decorations, currentItem, notePlaceholder, keepPropertiesClosed, keepCursorOut, keepPropertiesFirst, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, tickAlong, newItemHere, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
+	return [decorations, currentItem, notePlaceholder, linkTitles, keepPropertiesClosed, keepCursorOut, keepPropertiesFirst, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, tickAlong, newItemHere, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
 }
 
 // ----- settings tab -------------------------------------------------------------------------
@@ -2153,6 +2209,16 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		this.boards = new Set(); // the open boards (KeepBoardView)
 		this.boardFilter = { text: "", tag: null, reminders: false, matches: null };
 		this.registerEditorExtension(checklistExtension(this));
+		this.watchTitles();
+		// Links in reading view show their notes' titles too (see linkTitle).
+		this.registerMarkdownPostProcessor((el, ctx) => {
+			for (const a of el.querySelectorAll("a.internal-link")) {
+				const href = a.getAttribute("data-href");
+				if (!href || a.textContent !== href) continue; // (a link with words of its own)
+				const title = this.linkTitle(href, ctx.sourcePath);
+				if (title) a.textContent = title;
+			}
+		});
 		this.addSettingTab(new FullKeepModeSettingTab(this.app, this));
 
 		this.addCommand({
@@ -2255,10 +2321,15 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 
 		// Keep's side menu, and its entries in the note's "⋮" menu.
 		this.registerView(LABELS_VIEW, leaf => new LabelsView(leaf, this));
-		this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+		this.registerEvent(this.app.workspace.on("file-menu", (menu, file, source) => {
 			if (!(file instanceof obsidian.TFile) || file.extension !== "md") return;
 			menu.addItem(item => item.setTitle("Labels").setIcon("tag").setSection("action")
 				.onClick(() => new LabelModal(this, file).open()));
+			// The open note's "⋮" (and its tab's menu) has no "Make a copy" of Obsidian's own (the
+			// file list's menu has).
+			if (source === "more-options" || source === "tab-header") {
+				menu.addItem(item => item.setTitle("Make a copy").setIcon("copy").setSection("action").onClick(() => void this.copyNote(file)));
+			}
 			const has = this.hasCheckboxes(file);
 			menu.addItem(item => item.setTitle(has ? "Hide checkboxes" : "Show checkboxes").setIcon("square-check-big").setSection("action")
 				.onClick(() => void this.setCheckboxes(file, !has)));
@@ -2436,10 +2507,13 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 
 	// Redraw all open editors after a settings change.
 	refreshEditors() {
-		this.app.workspace.iterateAllLeaves(leaf => {
+		const leaves = [];
+		this.app.workspace.iterateAllLeaves(leaf => { leaves.push(leaf); });
+		for (const entry of this.popupPool ?? []) if (!leaves.includes(entry.leaf)) leaves.push(entry.leaf); // (the pop-up's too)
+		for (const leaf of leaves) {
 			const cm = leaf.view instanceof obsidian.MarkdownView ? leaf.view.editor?.cm : null;
 			cm?.dispatch({ effects: refreshEffect.of(null) });
-		});
+		}
 	}
 
 	// Deepest level an item may have, given its list's top level and the item above it.
@@ -2578,25 +2652,34 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		menu.showAtMouseEvent(event);
 	}
 
-	// Keep's "⋮" menu: delete, make a copy, labels; "More…" has Obsidian's own menu.
+	// Keep's actions on a note: one list for every menu that has them (a card's, the note's
+	// "⋮" on phones, the open note's "⋮" on computers) - each menu had its own, and "Make a
+	// copy" was only on phones. `view`: the note open (Delete closes its pop-up first).
+	addNoteItems(menu, file, view = null) {
+		menu.addItem(item => item.setTitle("Delete").setIcon("trash-2").setWarning(true).onClick(async () => {
+			view?.containerEl.closest(".modal")?.querySelector(".fkm-back-button, .modal-close-button")?.click();
+			await this.app.fileManager.trashFile(file);
+			new obsidian.Notice("Note moved to the trash");
+		}));
+		menu.addItem(item => item.setTitle("Make a copy").setIcon("copy").onClick(() => void this.copyNote(file)));
+		menu.addItem(item => item.setTitle("Labels").setIcon("tag").onClick(() => new LabelModal(this, file).open()));
+	}
+
+	async copyNote(file) {
+		let path = obsidian.normalizePath(`${file.parent?.path ?? ""}/${file.basename} copy.md`);
+		for (let i = 2; this.app.vault.getAbstractFileByPath(path); i++) {
+			path = obsidian.normalizePath(`${file.parent?.path ?? ""}/${file.basename} copy ${i}.md`);
+		}
+		await this.app.vault.copy(file, path);
+		new obsidian.Notice("Copy made");
+	}
+
+	// Keep's "⋮" menu of the open note (phones); "More…" has Obsidian's own menu.
 	showNoteMenu(view, event) {
 		const file = view.file;
 		if (!file) return;
 		const menu = new obsidian.Menu();
-		menu.addItem(item => item.setTitle("Delete").setIcon("trash-2").setWarning(true).onClick(async () => {
-			view.containerEl.closest(".modal")?.querySelector(".fkm-back-button, .modal-close-button")?.click();
-			await this.app.fileManager.trashFile(file);
-			new obsidian.Notice("Note moved to the trash");
-		}));
-		menu.addItem(item => item.setTitle("Make a copy").setIcon("copy").onClick(async () => {
-			let path = obsidian.normalizePath(`${file.parent?.path ?? ""}/${file.basename} copy.md`);
-			for (let i = 2; this.app.vault.getAbstractFileByPath(path); i++) {
-				path = obsidian.normalizePath(`${file.parent?.path ?? ""}/${file.basename} copy ${i}.md`);
-			}
-			await this.app.vault.copy(file, path);
-			new obsidian.Notice("Copy made");
-		}));
-		menu.addItem(item => item.setTitle("Labels").setIcon("tag").onClick(() => new LabelModal(this, file).open()));
+		this.addNoteItems(menu, file, view);
 		menu.addSeparator();
 		menu.addItem(item => item.setTitle("More…").setIcon("more-horizontal").onClick(() => {
 			const more = new obsidian.Menu();
@@ -3620,12 +3703,8 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		const archived = this.isArchived(file);
 		menu.addItem(item => item.setTitle(archived ? "Unarchive" : "Archive").setIcon(archived ? "archive-restore" : "archive")
 			.onClick(() => void this.toggleArchive(note)));
-		menu.addItem(item => item.setTitle("Labels").setIcon("tag").onClick(() => new LabelModal(this, file).open()));
 		menu.addSeparator();
-		menu.addItem(item => item.setTitle("Delete").setIcon("trash-2").setWarning(true).onClick(async () => {
-			await this.app.fileManager.trashFile(file);
-			new obsidian.Notice("Note moved to the trash");
-		}));
+		this.addNoteItems(menu, file);
 		menu.showAtMouseEvent(event);
 	}
 
@@ -4212,13 +4291,56 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			// A "#" or "^" in the note's name: Obsidian reads it as a heading or block of a note.
 			const whole = FullKeepModePlugin.nameKey(String(linktext).split("|")[0]);
 			const named = this.app.vault.getMarkdownFiles().filter(f => FullKeepModePlugin.nameKey(f.basename) === whole);
-			return named.length === 1 ? named[0] : null;
+			if (named.length === 1) return named[0];
+			// A note's title (its file keeps its name when the title changes): the note with it.
+			const titled = this.settings.keepTitles ? this.app.vault.getMarkdownFiles().filter(f => FullKeepModePlugin.nameKey(this.titleOf(f)) === whole) : [];
+			return titled.length === 1 ? titled[0] : null;
 		}
 		// Several: the one in the folder the link names, else next to the note with the link.
 		const folder = linkpath.includes("/") ? FullKeepModePlugin.nameKey(linkpath.slice(0, linkpath.lastIndexOf("/"))) : null;
 		const source = sourcePath?.includes("/") ? sourcePath.slice(0, sourcePath.lastIndexOf("/")) : "";
 		return found.find(f => folder !== null && FullKeepModePlugin.nameKey(f.parent?.path ?? "") === folder)
 			?? found.find(f => (f.parent?.path ?? "") === source) ?? found[0];
+	}
+
+	// What a link to a note shows: the note's title, like everywhere else - a new title no
+	// longer renames the note's file (renamed, the same note edited on another device came back
+	// as a second note), so the name written in the link is the file's. Null: the link shows
+	// what's written (no such note, no title, a heading or block of a note, the same words).
+	linkTitle(linktext, sourcePath) {
+		linktext = String(linktext ?? "").trim();
+		if (!this.settings.keepTitles || !linktext || /[#^|]/.test(linktext)) return null;
+		const file = this.app.metadataCache.getFirstLinkpathDest(obsidian.getLinkpath(linktext), sourcePath ?? "") ?? this.noteForLink(linktext, sourcePath);
+		if (!(file instanceof obsidian.TFile) || file.extension !== "md") return null;
+		const title = this.titleOf(file);
+		return title && title !== linktext ? title : null;
+	}
+
+	// Titles changed (or notes renamed): links and cards that show them are drawn again.
+	watchTitles() {
+		this.titlesVersion = 0;
+		const seen = new Map();
+		const check = file => {
+			if (!(file instanceof obsidian.TFile) || file.extension !== "md") return;
+			const title = this.titleOf(file);
+			if (seen.has(file.path) && seen.get(file.path) !== title) {
+				this.titlesVersion++;
+				window.clearTimeout(this.titlesTimer);
+				this.titlesTimer = window.setTimeout(() => {
+					this.refreshEditors();
+					this.boards.forEach(board => board.renderSoon());
+				}, 300);
+			}
+			seen.set(file.path, title);
+		};
+		this.app.workspace.onLayoutReady(() => this.app.vault.getMarkdownFiles().forEach(file => seen.set(file.path, this.titleOf(file))));
+		this.registerEvent(this.app.metadataCache.on("changed", check));
+		this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+			if (!seen.has(oldPath)) return;
+			seen.delete(oldPath);
+			seen.set(file.path, "\u0000"); // (links that named it lead elsewhere now: draw them again)
+			check(file);
+		}));
 	}
 
 	// Ctrl/Cmd+click on a card or on a link in a pop-up, like in Keep's website: the board in
@@ -4654,14 +4776,15 @@ class NoteModal extends obsidian.Modal {
 // (ticked ones are only counted, like on Keep's cards), with Markdown cleaned up. What
 // counts as ticked is up to tickedLayout, as in the open note: everything in its "ticked
 // items" section, so also an unticked item under a ticked one.
-function cardPreview(text, unit, settings) {
+// `linkTitle`: what a link shows instead of the name in it (a note's title), or null.
+function cardPreview(text, unit, settings, linkTitle = () => null) {
 	const front = text.match(/^---\n[\s\S]*?\n---\n/)?.[0] ?? "";
 	const lines = text.slice(front.length).split("\n");
 	const image = /!\[\[([^\]|#]+)[^\]]*\]\]|!\[[^\]]*\]\(([^)\s]+)[^)]*\)/.exec(text.slice(front.length));
 	const clean = md => md
 		.replace(/!\[\[[^\]]*\]\]|!\[[^\]]*\]\([^)]*\)/g, "")
 		.replace(/\[\[([^\]|]*)\|([^\]]*)\]\]/g, "$2")
-		.replace(/\[\[([^\]]*)\]\]/g, "$1")
+		.replace(/\[\[([^\]]*)\]\]/g, (m, name) => linkTitle(name) ?? name)
 		.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
 		.replace(/<\/?(?:b|i|u|s|strong|em|mark)>/g, "")
 		.replace(/^#{1,6}\s+/, "")
@@ -4814,10 +4937,10 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 
 	async preview(file) {
 		const { settings } = this.plugin;
-		const made = `${file.stat.mtime} ${settings.sinkTicked} ${settings.ghostParents}`;
+		const made = `${file.stat.mtime} ${settings.sinkTicked} ${settings.ghostParents} ${this.plugin.titlesVersion}`;
 		const known = this.previews.get(file.path);
 		if (known && known.made === made) return known.preview;
-		const preview = cardPreview(await this.plugin.app.vault.cachedRead(file), indentUnit(this.app), settings);
+		const preview = cardPreview(await this.plugin.app.vault.cachedRead(file), indentUnit(this.app), settings, name => this.plugin.linkTitle(name, file.path));
 		this.previews.set(file.path, { made, preview });
 		return preview;
 	}

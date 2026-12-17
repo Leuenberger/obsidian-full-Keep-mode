@@ -1004,6 +1004,58 @@ def main():
         check("a new note's long first title stays whole; the name it gets is cut to fit every system (phones, Windows)",
               got["title"] == long_title and 0 < len(got["name"]) <= 80 and got["name"].startswith("Universal AI"), got)
 
+        # A link shows the note it leads to by its title: a new title doesn't rename the file, so
+        # the link still names the file ("Lean Setup for 2027" read where the note was now
+        # "Lean Setup, late 2026").
+        got = ob.js(PRELUDE + r"""if (!app.vault.getAbstractFileByPath(FOLDER)) await app.vault.createFolder(FOLDER);
+            const p = app.plugins.plugins['full-keep-mode'];
+            const target = await app.vault.create(FOLDER + '/Old name.md', '---\nkeep_title: New title\n---\nThe target\n');
+            const linker = await app.vault.create(FOLDER + '/Linker.md', 'See [[Old name]] here and `[[Old name]]` in code\nBy title: [[New title]]\n\n- [ ] item [[Old name]]\n- [x] done [[Old name]]\n');
+            await wait(800);
+            const leaf = newTab(); await leaf.openFile(linker, { state: { mode: 'source' } }); await wait(800);
+            const cm = leaf.view.editor.cm; cm.dispatch({ selection: { anchor: cm.state.doc.length } }); await wait(400);
+            const lines = [...cm.contentDOM.querySelectorAll('.cm-line')].map(l => l.textContent);
+            const ticked = [...cm.contentDOM.querySelectorAll('.fkm-ticked-text')].map(e => e.textContent);
+            cm.dispatch({ selection: { anchor: cm.state.doc.toString().indexOf('Old name') + 2 } }); await wait(300);
+            const editing = [...cm.contentDOM.querySelectorAll('.cm-line')][0].textContent;
+            cm.dispatch({ selection: { anchor: cm.state.doc.length } }); await wait(300);
+            const before = new Set(); app.workspace.iterateAllLeaves(l => { if (l.view?.file) before.add(l.view.file.path); });
+            cm.contentDOM.querySelector('.fkm-link-title').click(); await wait(1500);
+            const openedNote = [...(p.openNotes ?? [])].pop()?.leaf?.view?.file?.path ?? app.workspace.getMostRecentLeaf()?.view?.file?.path;
+            [...(p.openNotes ?? [])].forEach(m => m.close()); await wait(300);
+            const byTitle = p.noteForLink('New title', linker.path)?.path ?? null;
+            await p.openNoteOnBoard(target); await wait(1200); [...(p.openNotes ?? [])].forEach(m => m.close()); await wait(300);
+            const board = [...p.boards][0];
+            const card = board ? (await board.preview(linker)).items.map(i => i.text) : null;
+            await leaf.setViewState({ type: 'markdown', state: { file: linker.path, mode: 'preview' } }); await wait(1800);
+            const reading = [...leaf.view.containerEl.querySelectorAll('a.internal-link')].map(a => a.textContent);
+            leaf.detach();
+            for (const f of [target, linker]) await app.vault.trash(f, true);
+            return { lines, ticked, editing, openedNote, byTitle, reading, card };""")
+        check("a link shows its note's title, not the file name it was written with (code stays as written)",
+              got["lines"][0] == "See New title here and [[Old name]] in code" and any("item New title" in l for l in got["lines"]), got)
+        check("…also in the ticked items", got["ticked"] == ["done New title"], got["ticked"])
+        check("…written as it is while the cursor is in it", "[[Old name]]" in got["editing"] or "Old name" in got["editing"], got["editing"])
+        check("…a click opens the note", got["openedNote"] == f"{FOLDER}/Old name.md", got["openedNote"])
+        check("…a link written with the title leads to the note (not to a new, empty one)", got["byTitle"] == f"{FOLDER}/Old name.md", got["byTitle"])
+        check("…and reading view shows the title too", got["reading"][:2] == ["New title", "New title"], got["reading"])
+        check("…and the note's card on the board", got["card"] is not None and any("New title" in (t or "") for t in got["card"]) and not any("Old name" in (t or "") for t in got["card"]), got["card"])
+
+        # Keep's actions on a note are in every menu of it ("Make a copy" was only on phones).
+        open_note("Copy me", "---\nkeep_title: Copy me\n---\n- [ ] one\n")
+        got = ob.js(PRELUDE + """const p = app.plugins.plugins['full-keep-mode']; const view = window.__tcLeaf.view; const f = view.file;
+            const items = () => { const t = [...document.querySelectorAll('.menu .menu-item-title')].map(e => e.textContent); document.querySelectorAll('.menu').forEach(x => x.remove()); return t; };
+            p.showCardMenu(f, new MouseEvent('contextmenu', { clientX: 200, clientY: 200 })); await wait(200); const card = items();
+            [...view.containerEl.querySelectorAll('.view-actions > *')].pop().click(); await wait(300); const open = items();
+            p.showNoteMenu(view, new MouseEvent('click', { clientX: 200, clientY: 200 })); await wait(200); const phone = items();
+            p.showCardMenu(f, new MouseEvent('contextmenu', { clientX: 200, clientY: 200 })); await wait(200);
+            [...document.querySelectorAll('.menu .menu-item')].find(e => e.textContent.includes('Make a copy')).click(); await wait(800);
+            const copy = app.vault.getAbstractFileByPath(FOLDER + '/Copy me copy.md');
+            return { card, open, phone, copy: copy ? await app.vault.read(copy) : null };""")
+        check("\"Make a copy\" is in every menu of a note: its card's, the open note's ⋮ (computer), the phone's ⋮",
+              all("Make a copy" in got[k] and "Labels" in got[k] for k in ("card", "open", "phone")), got)
+        check("…and makes a copy of it", got["copy"] == "---\nkeep_title: Copy me\n---\n- [ ] one\n", got["copy"])
+
         # A note opened in the pop-up is drawn right from the start: the pop-up's editor had it
         # loaded out of sight, measured nothing there, and the wrapped lines of the first item
         # shown went to the edge (its first items ticked, out of sight).
