@@ -1126,15 +1126,18 @@ function checklistExtension(plugin) {
 					decos.push(Decoration.line({ class: "fkm-item" }).range(head.from));
 				}
 				if (!s.alignExtraLines) return;
-				// Wrapped lines of the item hang exactly under its text.
-				decos.push(Decoration.line({ class: `fkm-task fkm-depth-${depth}` }).range(head.from));
+				// Wrapped lines of the item hang exactly under its text - also a text that starts with
+				// spaces (two after the checkbox, say): that many spaces further (see styles.css).
+				const spaces = item.text.match(/^[  ]*/)[0].length;
+				const attributes = spaces ? { style: `--fkm-lead: ${spaces}` } : undefined;
+				decos.push(Decoration.line({ class: `fkm-task fkm-depth-${depth}`, attributes }).range(head.from));
 				// Extra lines: their leading whitespace becomes a spacer that puts the
 				// text under the item's text.
 				for (let k = 1; k <= item.extra.length; k++) {
 					const line = doc.line(item.line + k);
 					if (!line.text.length) continue;
 					const lead = line.text.match(/^[ \t]*/)[0];
-					decos.push(Decoration.line({ class: `fkm-extra fkm-depth-${depth}${item.checked ? " fkm-done" : ""}` }).range(line.from));
+					decos.push(Decoration.line({ class: `fkm-extra fkm-depth-${depth}${item.checked ? " fkm-done" : ""}`, attributes }).range(line.from));
 					const spacer = new SpacerWidget(depth);
 					if (!live) continue;
 					if (lead.length) decos.push(Decoration.replace({ widget: spacer }).range(line.from, line.from + lead.length));
@@ -1298,6 +1301,19 @@ function checklistExtension(plugin) {
 		const ranges = sel.ranges.map(r => (r.empty ? EditorSelection.cursor(out(fix(r.head, true))) : r));
 		if (!changed) return tr;
 		return [tr, { selection: EditorSelection.create(ranges, sel.mainIndex), sequential: true }];
+	});
+
+	// Undo and Redo bring back where the cursor was without the editor's filters (CodeMirror's
+	// history skips them): put right the same way, at once (never in front of an item's text, in
+	// a ticked item out of sight or in the properties).
+	const cursorAfterHistory = ViewPlugin.fromClass(class {
+		update(update) {
+			if (!update.transactions.some(tr => tr.isUserEvent("undo") || tr.isUserEvent("redo"))) return;
+			const view = update.view;
+			queueMicrotask(() => {
+				if (view.dom.isConnected) view.dispatch({ selection: view.state.selection });
+			});
+		}
 	});
 
 	// Typing right after "- [ ]" (before the space that follows it) would break the item
@@ -1473,6 +1489,39 @@ function checklistExtension(plugin) {
 			userEvent: tr.annotation(Transaction.userEvent),
 			scrollIntoView: true,
 		};
+	});
+
+	// An item's lines stay its lines, and the list one list:
+	//  - typed on an empty line of an item, the text gets the item's indentation (without, it
+	//    was a stray line of its own)
+	//  - a line of an item emptied (Backspace, Delete) keeps the indentation: empty, it ended
+	//    the list there, and the rest became a list of its own
+	//  - text that comes to a line right under a list (in front of a "- " list there, say)
+	//    never joins a ticked item out of sight - it vanished into the ticked section: a blank
+	//    line keeps it apart
+	const keepItemLines = EditorState.transactionFilter.of(tr => {
+		const state = tr.startState;
+		const sel = state.selection.main;
+		if (!tr.docChanged || !(tr.isUserEvent("input") || tr.isUserEvent("delete")) || tr.annotation(tickedEdit) || tr.annotation(clickEdit)
+			|| state.selection.ranges.length > 1 || !sel.empty || !livePreview(state) || !enabledFor(state)) return tr;
+		const unit = indentUnit(app);
+		const doc = state.doc;
+		const line = doc.lineAt(sel.head);
+		const inside = findBlock(doc, line.number, unit);
+		const now = tr.newDoc.lineAt(tr.newSelection.main.head);
+		if (now.number !== line.number) return tr;
+		if (inside) {
+			if (inside.items.some(item => item.line === line.number) || hiddenLines(inside, settings()).has(line.number)) return tr;
+			const owner = [...inside.items].reverse().find(item => item.line < line.number);
+			const indent = unit.useTab ? "\t".repeat(owner.depth + 1) : " ".repeat(unit.tabSize * (owner.depth + 1));
+			const typedOnEmpty = tr.isUserEvent("input") && !line.text && now.text && !isIndented(now.text) && !parseTask(now.text, unit);
+			const emptied = tr.isUserEvent("delete") && line.text && !isIndented(line.text) && !now.text && line.number < inside.toLine;
+			return typedOnEmpty || emptied ? [tr, { changes: { from: now.from, insert: indent }, sequential: true }] : tr;
+		}
+		if (!line.text || line.number < 2 || !findBlock(doc, line.number - 1, unit)) return tr;
+		const after = findBlock(tr.newDoc, now.number, unit);
+		if (!after || after.items.some(item => item.line === now.number) || !hiddenLines(after, settings()).has(now.number)) return tr;
+		return [tr, { changes: { from: now.from, insert: "\n" }, sequential: true }];
 	});
 
 	// Deleting what's selected - typing over it, Enter, a paste, Backspace, Delete, Cut -
@@ -1781,7 +1830,11 @@ function checklistExtension(plugin) {
 			view.requestMeasure({
 				key: this,
 				read: v => this.read(v),
-				write: ({ gripShift, gripWidth, ...found }, v) => {
+				write: ({ gripShift, gripWidth, space, ...found }, v) => {
+					if (space && space !== this.space) {
+						this.space = space;
+						v.dom.style.setProperty("--fkm-space", `${space}px`);
+					}
 					if (gripShift !== null && gripShift !== this.gripShift) {
 						this.gripShift = gripShift;
 						v.dom.style.setProperty("--fkm-grip-shift", `${gripShift}px`);
@@ -1804,10 +1857,13 @@ function checklistExtension(plugin) {
 			// sight with their notes loaded): everything measures 0 there, and a 0 kept put the
 			// wrapped lines at the edge once the note was shown. It measures again when shown.
 			const area = v.contentDOM.getBoundingClientRect();
-			if (!v.dom.isConnected || area.width < 1 || area.height < 1) return { gripShift: null, gripWidth: null };
+			if (!v.dom.isConnected || area.width < 1 || area.height < 1) return { gripShift: null, gripWidth: null, space: null };
 			const unit = indentUnit(app);
 			const doc = v.state.doc;
 			const ranges = v.state.selection.ranges;
+			// A space's width in the text (the one after each checkbox), for texts that start with spaces.
+			const gap = v.contentDOM.querySelector(".cm-line.fkm-item .fkm-gap");
+			const space = gap ? Math.round(gap.getBoundingClientRect().width * 100) / 100 || null : null;
 			const touched = line => ranges.some(r => r.from <= line.to && r.to >= line.from);
 			const live = livePreview(v.state); // (where the prefix is drawn all the same)
 			const lineElAt = pos => {
@@ -1887,7 +1943,7 @@ function checklistExtension(plugin) {
 					}
 				});
 			}
-			const found = { gripShift, gripWidth };
+			const found = { gripShift, gripWidth, space };
 			for (const [depth, hang] of Object.entries(hangs)) {
 				const start = spacerStarts[depth];
 				found[depth] = { hang, spacer: start === undefined ? null : Math.max(0, Math.round((hang - start) * 100) / 100) };
@@ -2117,7 +2173,7 @@ function checklistExtension(plugin) {
 		}
 	});
 
-	return [decorations, currentItem, notePlaceholder, linkTitles, keepPropertiesClosed, keepCursorOut, keepPropertiesFirst, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, tickAlong, newItemHere, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
+	return [decorations, currentItem, notePlaceholder, linkTitles, cursorAfterHistory, keepPropertiesClosed, keepCursorOut, keepPropertiesFirst, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, tickAlong, newItemHere, keepItemLines, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
 }
 
 // ----- settings tab -------------------------------------------------------------------------

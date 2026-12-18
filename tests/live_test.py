@@ -1027,7 +1027,8 @@ def main():
             await p.openNoteOnBoard(target); await wait(1200); [...(p.openNotes ?? [])].forEach(m => m.close()); await wait(300);
             const board = [...p.boards][0];
             const card = board ? (await board.preview(linker)).items.map(i => i.text) : null;
-            await leaf.setViewState({ type: 'markdown', state: { file: linker.path, mode: 'preview' } }); await wait(1800);
+            await leaf.setViewState({ type: 'markdown', state: { file: linker.path, mode: 'preview' } });
+            for (let i = 0; i < 40 && leaf.view.containerEl.querySelectorAll('a.internal-link').length < 2; i++) await wait(100);
             const reading = [...leaf.view.containerEl.querySelectorAll('a.internal-link')].map(a => a.textContent);
             leaf.detach();
             for (const f of [target, linker]) await app.vault.trash(f, true);
@@ -1040,6 +1041,28 @@ def main():
         check("…a link written with the title leads to the note (not to a new, empty one)", got["byTitle"] == f"{FOLDER}/Old name.md", got["byTitle"])
         check("…and reading view shows the title too", got["reading"][:2] == ["New title", "New title"], got["reading"])
         check("…and the note's card on the board", got["card"] is not None and any("New title" in (t or "") for t in got["card"]) and not any("Old name" in (t or "") for t in got["card"]), got["card"])
+
+        # Corners the random testers found (all older than 2.5.37).
+        got = then("Some text first\n\n- [ ] w1 item\n", "Some text first\n", lambda: (key("Delete", 46), undo(), ob.js(PRELUDE + "window.__tcLeaf.view.editor.redo(); await wait(300);")), start=False)
+        head = ob.js("const cm = window.__tcLeaf.view.editor.cm; const h = cm.state.selection.main.head; return cm.state.doc.sliceString(h, h + 4);")
+        check("Undo and Redo never leave the cursor in front of an item's text", got == "Some text first\n- [ ] w1 item\n" and head == "w1 i", (repr(got), head))
+        got = then("- [ ] Some text after\n\n\tQ\n", "Some text after\n", types("X"))
+        check("typed on an empty line of an item, the text is the item's (lined up, not a stray line)", got == "- [ ] Some text after\n\tX\n\tQ\n", repr(got))
+        got = then("- [ ] \nQ\n- [x] done\n- [ ] more\n", "Q", lambda: key("Backspace", 8))
+        check("a line of an item emptied with Backspace doesn't split the list in two", got == "- [ ] \n\t\n- [x] done\n- [ ] more\n", repr(got))
+        got = then("- [ ] w2\n- [x] w4\n- P1\n- P2\n", "- P1", types("Q"), start=True)
+        check("text typed right under a list never vanishes into a ticked item out of sight", got == "- [ ] w2\n- [x] w4\n\nQ- P1\n- P2\n", repr(got))
+        open_note("Code look", "- [ ] w5 item\nloose line\n\tone tab\n\t\n\tafter empty\n\t- [ ] sub after empty\n- [ ]  two spaces then a rather long item text that wraps onto a second line on the screen for sure, and more words to be very sure\n")
+        xs = ob.js(PRELUDE + r"""await wait(500); const cm = window.__tcLeaf.view.editor.cm; cm.dispatch({ selection: { anchor: 0 } }); await wait(400);
+            const at = (word, wrapped) => { const line = [...cm.contentDOM.querySelectorAll('.cm-line')].find(l => l.textContent.includes(word));
+                const w = document.createTreeWalker(line, NodeFilter.SHOW_TEXT); let t; while ((t = w.nextNode()) && !t.textContent.includes(word));
+                const r = document.createRange(); r.setStart(t, t.textContent.indexOf(word)); r.setEnd(wrapped ? line : t, wrapped ? line.childNodes.length : t.textContent.indexOf(word) + 1);
+                const rects = [...r.getClientRects()].filter(x => x.width > 1); return wrapped ? Math.round(Math.min(...rects.slice(1).map(x => x.left))) - Math.round(rects[0].left) : Math.round(rects[0].left); };
+            const font = word => getComputedStyle([...cm.contentDOM.querySelectorAll('.cm-line')].find(l => l.textContent.includes(word)).querySelector('.cm-hmd-indented-code') ?? document.body).fontFamily === getComputedStyle(cm.contentDOM).fontFamily;
+            return { item: at('w5'), loose: at('loose'), tab: at('one tab'), after: at('after empty'), sub: at('sub after') - at('w5'), font: font('after empty') && font('sub after'), twoSpaces: at('two spaces', true) };""")
+        check("lines after an empty line in an item are text, lined up (Obsidian drew them as code)",
+              xs["item"] == xs["loose"] == xs["tab"] == xs["after"] and xs["font"], xs)
+        check("…and a text starting with two spaces wraps under its first letter", xs["twoSpaces"] == 0, xs)
 
         # Keep's actions on a note are in every menu of it ("Make a copy" was only on phones).
         open_note("Copy me", "---\nkeep_title: Copy me\n---\n- [ ] one\n")

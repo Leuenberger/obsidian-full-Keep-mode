@@ -57,8 +57,10 @@ def corpus(vault, count=150):
 
 def load(source=None):
     """Start the plugin afresh (the working copy's build, or the one given) and load the testers."""
-    source = (REPO / "main.js").read_bytes() if source is None else source
     path = ob.js("return app.vault.adapter.getFullPath(app.vault.configDir + '/plugins/full-keep-mode/main.js');")
+    if source is None:  # (the working copy's styles too)
+        source = (REPO / "main.js").read_bytes()
+        Path(path).with_name("styles.css").write_bytes((REPO / "styles.css").read_bytes())
     Path(path).write_bytes(source)
     ob.js("await app.plugins.disablePlugin('full-keep-mode'); await app.plugins.enablePlugin('full-keep-mode'); await new Promise(r => setTimeout(r, 1500)); return 1;")
     for name in ("lists.js", "monkey.js", "monkey_board.js"):
@@ -68,7 +70,8 @@ def load(source=None):
         out = ob.call("Runtime.evaluate", expression=script)
         if "exceptionDetails" in out:
             raise SystemExit(f"{name}: {out['exceptionDetails']['exception']['description']}")
-    ob.js("require('@electron/remote').getCurrentWindow().focus(); require('@electron/remote').getCurrentWebContents().setBackgroundThrottling(false); return 1;")
+    # (No bringing the window to the front: the page acts as if it were, see live_test.Obsidian.)
+    ob.js("require('@electron/remote').getCurrentWebContents().setBackgroundThrottling(false); return 1;")
 
 
 def show(text):

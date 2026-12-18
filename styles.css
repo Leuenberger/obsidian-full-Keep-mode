@@ -467,8 +467,15 @@ body.fkm-keep .cm-line.fkm-extra .cm-indent::before {
    an important rule can replace: one rule, the measure per level comes from a variable. */
 body.fkm-keep .cm-line.fkm-task,
 body.fkm-keep .cm-line.fkm-extra {
-	padding-inline-start: var(--fkm-hang) !important;
-	text-indent: calc(-1 * var(--fkm-hang)) !important;
+	/* (--fkm-lead: spaces the item's text starts with, two after the checkbox, say) */
+	--fkm-at: calc(var(--fkm-hang) + var(--fkm-lead, 0) * var(--fkm-space, 0px));
+	padding-inline-start: var(--fkm-at) !important;
+	text-indent: calc(-1 * var(--fkm-at)) !important;
+}
+
+/* An item's further lines start under its first letter too. */
+.cm-line.fkm-extra .fkm-extra-spacer {
+	margin-inline-end: calc(var(--fkm-lead, 0) * var(--fkm-space, 0px));
 }
 
 .cm-line.fkm-depth-0 { --fkm-hang: var(--fkm-hang-0, 31px); }
@@ -477,6 +484,18 @@ body.fkm-keep .cm-line.fkm-extra {
 .cm-line.fkm-depth-3 { --fkm-hang: var(--fkm-hang-3, 139px); }
 .cm-line.fkm-depth-4 { --fkm-hang: var(--fkm-hang-4, 175px); }
 .cm-line.fkm-depth-5 { --fkm-hang: var(--fkm-hang-5, 211px); }
+
+/* An item, or an item's line, after an empty line is text, not code (Obsidian draws indented
+   text after an empty line as code: another font, padding - it stood out of line). */
+body.fkm-keep .cm-line.fkm-task .cm-hmd-indented-code,
+body.fkm-keep .cm-line.fkm-extra .cm-hmd-indented-code {
+	font-family: inherit;
+	font-size: inherit;
+	color: inherit;
+	background: none;
+	padding: 0;
+	border-radius: 0;
+}
 
 .fkm-extra-spacer.fkm-depth-0 { width: var(--fkm-spacer-0, 31px); }
 .fkm-extra-spacer.fkm-depth-1 { width: var(--fkm-spacer-1, 31px); }

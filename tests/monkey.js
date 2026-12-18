@@ -308,7 +308,10 @@
 			if (i < 0) continue;
 			const range = document.createRange();
 			range.setStart(n, i); range.setEnd(n, i + 1);
-			return { x: range.getBoundingClientRect().left, rtl: /[֐-ࣿ]/.test(n.textContent) };
+			// (A tag or code drawn as a pill: the pill is what lines up, its letters sit inside it.)
+			const pill = n.parentElement.closest(".cm-hashtag, .cm-inline-code:not(.cm-hmd-indented-code)");
+			const x = pill && n === pill.firstChild && i === 0 ? pill.getBoundingClientRect().left : range.getBoundingClientRect().left;
+			return { x, rtl: /[֐-ࣿ]/.test(n.textContent) };
 		}
 		return null;
 	};
@@ -332,8 +335,7 @@
 			while ((node = walker.nextNode())) {
 				if (node.parentElement.closest(".fkm-prefix, .cm-widgetBuffer, .fkm-gap")) continue; // (the checkbox, the space after it)
 				const i = node.textContent.search(/\S/);
-				if (i === 0) { first = [node, i]; break; }
-				if (node.textContent.length) break; // (text starting with spaces: lined up by the other items)
+				if (i >= 0) { first = [node, i]; break; } // (also after spaces the text starts with)
 			}
 			if (!first || /[֐-ࣿ]/.test(line.textContent)) continue;
 			const range = document.createRange();
@@ -377,7 +379,17 @@
 			if (!box) return `line ${item.line} has no checkbox`;
 			(boxes.get(item.depth) ?? boxes.set(item.depth, []).get(item.depth)).push(box.left);
 			if (!settings.alignExtraLines) continue;
-			for (const e of [el, ...item.extra.map((_, k) => of(item.line + 1 + k))]) {
+			// (A text that starts with spaces: all its lines start that much further - its own line up.)
+			const own = /^\s/.test(lineOfEl(cm, el).text.slice(startOf(lineOfEl(cm, el).text)));
+			if (own) {
+				const x0 = firstLetter(el)?.x;
+				for (const e of item.extra.map((_, k) => of(item.line + 1 + k))) {
+					const raw = e && lineOfEl(cm, e).text;
+					const letter = e && !/^\s|^[-*+] |^\d+[.)] /.test(raw.slice(startOf(raw))) && firstLetter(e);
+					if (x0 != null && letter && !letter.rtl && Math.abs(letter.x - x0) > 1.6) return `the lines of an item starting with spaces aren't lined up (${Math.round(x0)}, ${Math.round(letter.x)})`;
+				}
+			}
+			for (const e of own ? [] : [el, ...item.extra.map((_, k) => of(item.line + 1 + k))]) {
 				const raw = e && lineOfEl(cm, e).text;
 				const letter = e && !/^\s|^[-*+] |^\d+[.)] /.test(raw.slice(startOf(raw))) && firstLetter(e);
 				if (letter && !letter.rtl) (texts.get(item.depth) ?? texts.set(item.depth, []).get(item.depth)).push(letter.x);
@@ -471,7 +483,10 @@
 				if (empty && missing(a.out, b.out)) return `Enter changed a ticked item ("${missing(a.out, b.out)}")`;
 				if (empty && missing(a.shown, b.shown)) return `Enter made an item vanish from the list ("${missing(a.shown, b.shown)}")`;
 				const further = inItem.line < before.line && before.column <= startOf(a.lines[before.line - 1]);
-				if (empty && !fresh && after.row !== before.row + (further && did.what !== "shiftEnter" ? 0 : 1)) return `Enter moved the cursor ${after.row - before.row} rows`;
+				// (Enter at the start of an item's line: the empty lines above it go, the list stays one.)
+				let blanks = 0;
+				for (let k = before.line - 1; further && k > inItem.line && !a.lines[k - 1]; k--) blanks++;
+				if (empty && !fresh && after.row !== before.row + (further && did.what !== "shiftEnter" ? -blanks : 1)) return `Enter moved the cursor ${after.row - before.row} rows`;
 				return grew("blocks", "Enter split a list") ?? grew("loose", "Enter left a line without indentation") ?? grew("broken", "Enter broke a checkbox");
 			case "backspace": case "delete":
 				if (come) return `deleting brought "${come}"`;
