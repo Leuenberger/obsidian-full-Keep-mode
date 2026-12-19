@@ -99,6 +99,18 @@ def main():
         print("       ", path, "-", ", ".join(parts), f"(ticked on the card/in the note: {before} -> {now})")
     # Notes that something (the plugin, a script, a sync) left broken.
     hurt = [(path, what) for path, text in notes.items() if (what := broken(text))]
+    # Two copies of one note (a sync bringing back a note renamed on another device did that):
+    # the same text in two notes.
+    body = lambda text: text[text.index("\n---\n", 3) + 5:] if text.startswith("---\n") and "\n---\n" in text[3:] else text
+    seen = {}
+    for path, text in sorted(notes.items()):
+        b = body(text).strip()
+        if len(b) < 200 or path.startswith("copilot/"):
+            continue
+        if b in seen:
+            hurt.append((path, f"the same text as {seen[b]} (two copies of one note?)"))
+        else:
+            seen[b] = path
     print(f"Notes left broken: {len(hurt)}")
     for path, what in hurt[:20]:
         print("  FAIL ", path, "-", what)
