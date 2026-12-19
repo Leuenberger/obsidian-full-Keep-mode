@@ -858,6 +858,11 @@ body.fkm-keep.is-phone .modal .fkm-back-button {
 }
 
 /* Keep's title instead of the file name. */
+/* A note showing its title (Keep's): no file name above it as a second title. */
+body.fkm-keep .fkm-titled .view-header-title-container {
+	display: none;
+}
+
 .fkm-has-title > .inline-title:not(.fkm-title) {
 	display: none;
 }

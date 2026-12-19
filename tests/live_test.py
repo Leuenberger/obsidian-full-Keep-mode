@@ -1024,13 +1024,13 @@ def main():
             const openedNote = [...(p.openNotes ?? [])].pop()?.leaf?.view?.file?.path ?? app.workspace.getMostRecentLeaf()?.view?.file?.path;
             [...(p.openNotes ?? [])].forEach(m => m.close()); await wait(300);
             const byTitle = p.noteForLink('New title', linker.path)?.path ?? null;
-            await p.openNoteOnBoard(target); await wait(1200); [...(p.openNotes ?? [])].forEach(m => m.close()); await wait(300);
-            const board = [...p.boards][0];
-            const card = board ? (await board.preview(linker)).items.map(i => i.text) : null;
             await leaf.setViewState({ type: 'markdown', state: { file: linker.path, mode: 'preview' } });
             for (let i = 0; i < 40 && leaf.view.containerEl.querySelectorAll('a.internal-link').length < 2; i++) await wait(100);
             const reading = [...leaf.view.containerEl.querySelectorAll('a.internal-link')].map(a => a.textContent);
             leaf.detach();
+            await p.openNoteOnBoard(target); await wait(1200); [...(p.openNotes ?? [])].forEach(m => m.close()); await wait(300);
+            const board = [...p.boards][0];
+            const card = board ? (await board.preview(linker)).items.map(i => i.text) : null;
             for (const f of [target, linker]) await app.vault.trash(f, true);
             return { lines, ticked, editing, openedNote, byTitle, reading, card };""")
         check("a link shows its note's title, not the file name it was written with (code stays as written)",
@@ -1041,6 +1041,29 @@ def main():
         check("…a link written with the title leads to the note (not to a new, empty one)", got["byTitle"] == f"{FOLDER}/Old name.md", got["byTitle"])
         check("…and reading view shows the title too", got["reading"][:2] == ["New title", "New title"], got["reading"])
         check("…and the note's card on the board", got["card"] is not None and any("New title" in (t or "") for t in got["card"]) and not any("Old name" in (t or "") for t in got["card"]), got["card"])
+
+        # One name for a note - its title. A new title keeps the file's name (no second copy after
+        # a sync), so the file's name must not show anywhere as a second title: the pop-up's bar
+        # above the note showed "Inbox / Lean Setup for 2027" over "Lean Setup, late 2026".
+        got = ob.js(PRELUDE + r"""if (!app.vault.getAbstractFileByPath(FOLDER)) await app.vault.createFolder(FOLDER);
+            const p = app.plugins.plugins['full-keep-mode'];
+            const f = await app.vault.create(FOLDER + '/File name 2027.md', '---\nkeep_title: Title late 2026\n---\nSome text\n');
+            await wait(600);
+            const visible = root => [...root.querySelectorAll('*')].filter(e => e.offsetParent !== null && ![...e.children].some(c => c.offsetParent !== null) && e.textContent.trim()).map(e => e.textContent.trim()).join(' | ');
+            await p.openNoteOnBoard(f); await wait(1500);
+            const m = [...p.openNotes].pop(); const popup = visible(m.modalEl); m.close(); await wait(400);
+            const leaf = newTab(); await leaf.openFile(f); await wait(800);
+            const tab = { header: visible(leaf.view.containerEl.querySelector('.view-header')), strip: leaf.tabHeaderInnerTitleEl?.textContent ?? null };
+            leaf.detach();
+            p.showReminder(f, moment(), false); await wait(300);
+            const notice = [...document.querySelectorAll('.notice')].map(n => n.textContent).find(t => t.includes('2027') || t.includes('2026')) ?? '';
+            document.querySelectorAll('.notice').forEach(n => { if (n.textContent.includes('2026') || n.textContent.includes('2027')) n.remove(); });
+            await app.vault.trash(f, true);
+            return { popup, tab, notice };""")
+        check("a note shows one name, its title: not its file's name above it in the pop-up",
+              "File name 2027" not in got["popup"] and "Title late 2026" in got["popup"], got["popup"])
+        check("…nor in its tab", "File name 2027" not in got["tab"]["header"] and got["tab"]["strip"] == "Title late 2026", got["tab"])
+        check("…nor in its reminder", "Title late 2026" in got["notice"] and "File name 2027" not in got["notice"], got["notice"])
 
         # Corners the random testers found (all older than 2.5.37).
         got = then("Some text first\n\n- [ ] w1 item\n", "Some text first\n", lambda: (key("Delete", 46), undo(), ob.js(PRELUDE + "window.__tcLeaf.view.editor.redo(); await wait(300);")), start=False)

@@ -1556,6 +1556,26 @@ function checklistExtension(plugin) {
 		return [done, { changes: placeTicked(doc, end, hit.kept, unit), sequential: true }];
 	});
 
+	// Typing (or deleting) over what's selected when ticked items out of sight are in it: done
+	// here, not by the browser - it changed what's drawn first, and what the editor read back
+	// from that could bring in a "- [ ]" of the items drawn around them (an extra empty item).
+	const keepTickedInput = EditorView.domEventHandlers({
+		beforeinput(event, view) {
+			const { state } = view;
+			const sel = state.selection;
+			if (sel.ranges.length > 1 || sel.main.empty || view.composing || !livePreview(state) || !enabledFor(state)) return false;
+			if (!keptTicked(state.doc, sel.main.from, sel.main.to, indentUnit(app), settings())) return false;
+			const type = event.inputType;
+			let insert;
+			if (type === "insertText" || type === "insertReplacementText") insert = event.data ?? event.dataTransfer?.getData("text/plain") ?? "";
+			else if (type.startsWith("delete")) insert = "";
+			else return false; // (Enter, a paste: handled by their own keys and events)
+			event.preventDefault();
+			view.dispatch(state.replaceSelection(insert), { userEvent: insert ? "input.type" : "delete.selection", scrollIntoView: true });
+			return true;
+		},
+	});
+
 	// Cut: what's seen goes to the clipboard and away, the ticked items in it stay (as above;
 	// in the clipboard too, they'd come back twice with a paste).
 	const keepTickedCut = EditorView.domEventHandlers({
@@ -2173,7 +2193,7 @@ function checklistExtension(plugin) {
 		}
 	});
 
-	return [decorations, currentItem, notePlaceholder, linkTitles, cursorAfterHistory, keepPropertiesClosed, keepCursorOut, keepPropertiesFirst, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, tickAlong, newItemHere, keepItemLines, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
+	return [decorations, currentItem, notePlaceholder, linkTitles, cursorAfterHistory, keepPropertiesClosed, keepCursorOut, keepPropertiesFirst, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, keepTickedInput, tickAlong, newItemHere, keepItemLines, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
 }
 
 // ----- settings tab -------------------------------------------------------------------------
@@ -2266,6 +2286,22 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		this.boardFilter = { text: "", tag: null, reminders: false, matches: null };
 		this.registerEditorExtension(checklistExtension(this));
 		this.watchTitles();
+		// A tab, and the window's title, name a note by its title too (see setTitle).
+		const markdownProto = obsidian.MarkdownView.prototype;
+		const hadOwn = Object.prototype.hasOwnProperty.call(markdownProto, "getDisplayText");
+		const inherited = markdownProto.getDisplayText;
+		const self = this;
+		markdownProto.getDisplayText = function () {
+			const file = this.file;
+			const title = file instanceof obsidian.TFile && self._loaded && self.settings.keepTitles ? self.titleOf(file) : "";
+			return title || inherited.call(this);
+		};
+		this.register(() => {
+			if (hadOwn) markdownProto.getDisplayText = inherited;
+			else delete markdownProto.getDisplayText;
+			this.app.workspace.iterateAllLeaves(leaf => leaf.updateHeader?.());
+		});
+		this.app.workspace.onLayoutReady(() => this.app.workspace.iterateAllLeaves(leaf => leaf.updateHeader?.()));
 		// Links in reading view show their notes' titles too (see linkTitle).
 		this.registerMarkdownPostProcessor((el, ctx) => {
 			for (const a of el.querySelectorAll("a.internal-link")) {
@@ -2498,6 +2534,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		this.popupHolder?.remove();
 		document.querySelectorAll(".fkm-note-footer, .fkm-bottom-bar, .fkm-title").forEach(el => el.remove());
 		document.querySelectorAll(".fkm-has-title").forEach(el => el.removeClass("fkm-has-title"));
+		document.querySelectorAll(".fkm-titled").forEach(el => el.removeClass("fkm-titled"));
 		document.querySelectorAll(".fkm-note-colored").forEach(el => {
 			el.removeClass("fkm-note-colored");
 			for (const c of COLORS) if (c.id) el.removeClass(`fkm-color-${c.id}`);
@@ -2785,10 +2822,14 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		if (!this.settings.keepTitles || !inline || !(file instanceof obsidian.TFile) || file.extension !== "md") {
 			old?.remove();
 			sizer?.removeClass("fkm-has-title");
+			view.containerEl.removeClass("fkm-titled");
 			return;
 		}
 		const title = this.titleOf(file);
 		sizer.addClass("fkm-has-title");
+		// The note's title is here: Obsidian's bar above doesn't show the file's name as a second
+		// one (a new title doesn't rename the file - see setTitle - so the two could differ).
+		view.containerEl.addClass("fkm-titled");
 		const el = old ?? createDiv({ cls: "fkm-title inline-title", attr: { contenteditable: "plaintext-only", spellcheck: "false", "data-placeholder": "Title" } });
 		if (!old) {
 			inline.before(el);
@@ -3086,7 +3127,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	}
 
 	showReminder(file, time, missed) {
-		const title = file.basename;
+		const title = this.titleOf(file) || file.basename; // (its title, as on its card)
 		const fragment = createFragment(f => {
 			f.createEl("b", { text: missed ? "Missed reminder" : "Reminder" });
 			f.appendText(` (${time.format("ddd D MMM, HH:mm")}): ${title} `);
@@ -4385,6 +4426,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 				this.titlesTimer = window.setTimeout(() => {
 					this.refreshEditors();
 					this.boards.forEach(board => board.renderSoon());
+					this.app.workspace.iterateAllLeaves(leaf => leaf.updateHeader?.()); // (tabs, the window's title)
 				}, 300);
 			}
 			seen.set(file.path, title);
@@ -4599,6 +4641,11 @@ class NoteModal extends obsidian.Modal {
 			console.error("[Full Keep Mode] Couldn't open the note:", err);
 		}
 		super.open();
+		// Shown now (its editor waited out of sight, where nothing is measured): measured for
+		// what's drawn, at once and once the pop-up has come in (see hangMeasure) - unmeasured,
+		// the wrapped lines of the first items went to the edge.
+		const cm = this.leaf?.view?.editor?.cm;
+		if (cm) for (const ms of [0, 350]) window.setTimeout(() => { if (cm.dom.isConnected) cm.dispatch({ effects: refreshEffect.of(null) }); }, ms);
 		if (this.isNew) {
 			// Ready to type, like Keep: the cursor in the note's text (or its first item) -
 			// after the pop-up has finished opening (it focuses itself as it opens).

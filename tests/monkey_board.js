@@ -263,7 +263,8 @@
 				await p.setTitle(file, title);
 				await sleep(400);
 				if (file.path !== path) return `a new title renamed the note (${path} -> ${file.path})`;
-				if (p.titleOf(file) !== title) return "a new title isn't the note's title";
+				// (Obsidian reads the properties back a moment after they're saved.)
+				if (!await until(() => p.titleOf(file) === title, 2500)) return `a new title isn't the note's title ("${p.titleOf(file)}" instead of "${title}")`;
 				return await close() ?? await untouched(file);
 			}
 			case "outsideRename": case "outsideDelete": {

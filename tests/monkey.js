@@ -200,7 +200,16 @@
 				cm.contentDOM.dispatchEvent(new ClipboardEvent("cut", { clipboardData: data, bubbles: true, cancelable: true }));
 				return { what: "selectCut", cut: data.getData("text/plain") };
 			}
-			case "selectType": if (!select()) return null; cm.dispatch(cm.state.replaceSelection("Q"), { userEvent: "input.type" }); return { what: "selectType", brings: "Q" };
+			case "selectType": {
+				if (!select()) return null;
+				// (Half the time typed like a keyboard does: through the browser, which changes what's drawn first.)
+				if (action.a < 0.5) {
+					await sleep(40); // (a selection is on the screen before anyone types over it)
+					document.execCommand("insertText", false, "Q");
+				}
+				else cm.dispatch(cm.state.replaceSelection("Q"), { userEvent: "input.type" });
+				return { what: "selectType", brings: "Q" };
+			}
 			case "selectEnter": if (!select()) return null; press(cm, "Enter"); return { what: "selectDelete" };
 			case "props": {
 				// The title, colour, a label or the pin changed while typing (what's typed not saved yet).
