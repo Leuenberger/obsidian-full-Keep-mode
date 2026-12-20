@@ -898,8 +898,51 @@ def main():
             el.focus(); el.textContent = 'C/D list'; el.blur(); await wait(1200);
             const f = window.__tcLeaf.view.file;
             return { file: f.basename, title: app.metadataCache.getFileCache(f)?.frontmatter?.keep_title };""")
-        check("editing the title updates keep_title; the note keeps its file (renamed, the same note edited on another device came back as a second note)",
-              renamed == {"file": "AB list", "title": "C/D list"}, renamed)
+        check("editing the title updates keep_title and renames the note", renamed == {"file": "CD list", "title": "C/D list"}, renamed)
+        # Renamed while another device still had changes of it that hadn't synced, a note comes
+        # back there under its former name (Obsidian Sync keeps it): those changes are added to
+        # the note, and the copy goes - no second note (as with "Nov 2026").
+        healed = ob.js(PRELUDE + r"""const p = app.plugins.plugins['full-keep-mode']; const a = app.vault.adapter;
+            const f = await app.vault.create(FOLDER + '/Heal old.md', '- [ ] milk\n- [ ] bread\n- [ ] butter\n- [ ] eggs\n- [ ] see [[Heal linked old]]\n'); await wait(300);
+            const l = await app.vault.create(FOLDER + '/Heal linked old.md', '- [ ] a\n- [ ] b\n- [ ] c\n'); await wait(300);
+            await p.setTitle(l, 'Heal linked new'); await wait(1500);
+            await p.setTitle(f, 'Heal new'); await wait(800);
+            const renamed = f.path;
+            // The other device's copy (bread ticked, butter deleted, jam added; the other note's old name),
+            // written the way Obsidian Sync does: with the note's creation time.
+            await a.write(FOLDER + '/Heal old.md', '- [ ] milk\n- [x] bread\n- [ ] jam\n- [ ] eggs\n- [ ] see [[Heal linked old]]\n', { ctime: f.stat.ctime, mtime: Date.now() });
+            for (let i = 0; i < 60 && await a.exists(FOLDER + '/Heal old.md'); i++) await wait(200);
+            await wait(500);
+            const back = await a.exists(FOLDER + '/Heal old.md');
+            const text = await app.vault.read(app.vault.getAbstractFileByPath(renamed));
+            // Changed here too since the rename (tea added): everything of both.
+            const g = await app.vault.create(FOLDER + '/Heal both old.md', '- [ ] milk\n- [ ] bread\n- [ ] butter\n- [ ] eggs\n'); await wait(300);
+            await p.setTitle(g, 'Heal both new'); await wait(800);
+            await app.vault.process(g, t => t + '- [ ] tea\n'); await wait(300);
+            await a.write(FOLDER + '/Heal both old.md', '- [ ] milk\n- [x] bread\n- [ ] jam\n- [ ] eggs\n', { ctime: g.stat.ctime, mtime: Date.now() });
+            for (let i = 0; i < 60 && await a.exists(FOLDER + '/Heal both old.md'); i++) await wait(200);
+            await wait(500);
+            const backBoth = await a.exists(FOLDER + '/Heal both old.md');
+            const textBoth = await app.vault.read(g);
+            for (const x of [l, g]) if (app.vault.getAbstractFileByPath(x.path)) await app.vault.trash(x, true);
+            // A new note given the former name, like the last one (made now): left alone.
+            await a.write(FOLDER + '/Heal old.md', '- [ ] milk\n- [ ] bread\n- [ ] butter\n- [ ] eggs\n', { ctime: Date.now(), mtime: Date.now() }); await wait(5000);
+            const keptNew = await a.exists(FOLDER + '/Heal old.md');
+            // A new note's first title, then the next new note ("Untitled" again, the same list, even with the
+            // same creation time - Windows gives a new file under a name just freed the old one's): left alone.
+            const u = await app.vault.create(FOLDER + '/Untitled 77.md', '- [ ] milk\n- [ ] bread\n- [ ] butter\n'); await wait(300);
+            await p.setTitle(u, 'Heal shop'); await wait(800);
+            await a.write(FOLDER + '/Untitled 77.md', '- [ ] milk\n- [ ] bread\n- [ ] butter\n', { ctime: u.stat.ctime, mtime: Date.now() }); await wait(5000);
+            const keptUntitled = await a.exists(FOLDER + '/Untitled 77.md');
+            for (const path of [renamed, FOLDER + '/Heal old.md', u.path, FOLDER + '/Untitled 77.md']) { const x = app.vault.getAbstractFileByPath(path); if (x) await app.vault.trash(x, true); }
+            return { renamed, back, text, backBoth, textBoth, keptNew, keptUntitled };""")
+        check("a note coming back under its former name from another device: it gets those changes (a line deleted there stays deleted, links lead to renamed notes), no second note",
+              healed["renamed"] == f"{FOLDER}/Heal new.md" and not healed["back"]
+              and healed["text"] == "---\nkeep_title: Heal new\n---\n- [ ] milk\n- [x] bread\n- [ ] jam\n- [ ] eggs\n- [ ] see [[Heal linked new]]\n", healed)
+        check("…changed on both devices: everything of both, no second note",
+              not healed["backBoth"] and healed["textBoth"] == "---\nkeep_title: Heal both new\n---\n- [ ] milk\n- [x] bread\n- [ ] butter\n- [ ] jam\n- [ ] eggs\n- [ ] tea\n", healed)
+        check("…a new note given the former name is left as it is", healed["keptNew"], healed)
+        check("…and the next new note, \"Untitled\" again, too", healed["keptUntitled"], healed)
 
         print("Import from Google Keep")
         export = {

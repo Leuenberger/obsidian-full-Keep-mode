@@ -55,6 +55,7 @@ const DEFAULT_SETTINGS = {
 	firstUsed: 0, // when the plugin was first used, for asking once for a star on GitHub
 	importedAt: 0, // when notes were last imported from Keep (the star is asked a week later)
 	starAsked: false,
+	renames: [], // notes renamed lately: { from, to, at } (see watchRenames)
 };
 
 const REPO_URL = "https://github.com/Leuenberger/obsidian-full-Keep-mode";
@@ -556,6 +557,101 @@ function placeTicked(doc, pos, kept, unit) {
 	const next = !block && !below && after.number < doc.lines ? doc.line(after.number + 1).text : null;
 	const apart = next !== null && !isBlank(next) && (isIndented(next) || !HARD_BREAK_RE.test(next)) ? "\n" : "";
 	return { from: after.to, insert: `\n${lines.join("\n")}${apart}` };
+}
+
+// Two copies of one note, each changed on its own (a note renamed on one device while another
+// still had changes of it that hadn't synced: Obsidian Sync keeps those under the former name).
+// One text with everything of both - nothing of either is lost: `ours` gives the properties and
+// the order; a line only in `theirs` comes in where it was there (after the line it followed
+// in both); a line in both, ticked in one of them, is ticked.
+function mergeCopies(ours, theirs) {
+	const split = text => {
+		const m = /^---\n[\s\S]*?\n---\n/.exec(text);
+		return m ? [m[0], text.slice(m[0].length)] : ["", text];
+	};
+	const [front, a] = split(ours);
+	const A = a.split("\n");
+	const B = split(theirs)[1].split("\n");
+	const TICK = /^(\s*[-*+] \[)[^\]](\])/;
+	const key = line => line.replace(TICK, "$1 $2").replace(/\u2019/g, "'").trimEnd();
+	const isTicked = line => /^\s*[-*+] \[[xX]\]/.test(line);
+	const both = (x, y) => (isTicked(y) && !isTicked(x) ? x.replace(TICK, "$1x$2") : x);
+	let s = 0;
+	while (s < A.length && s < B.length && key(A[s]) === key(B[s])) s++;
+	let e = 0;
+	while (e < A.length - s && e < B.length - s && key(A[A.length - 1 - e]) === key(B[B.length - 1 - e])) e++;
+	const a1 = A.slice(s, A.length - e);
+	const b1 = B.slice(s, B.length - e);
+	// The longest run of lines both have in the same order (the rest: each copy's own).
+	const pairs = [];
+	const n = a1.length;
+	const m = b1.length;
+	if (n * m <= 4e6) {
+		const L = new Int32Array((n + 1) * (m + 1));
+		for (let i = n - 1; i >= 0; i--) {
+			for (let j = m - 1; j >= 0; j--) {
+				L[i * (m + 1) + j] = key(a1[i]) === key(b1[j]) ? L[(i + 1) * (m + 1) + j + 1] + 1 : Math.max(L[(i + 1) * (m + 1) + j], L[i * (m + 1) + j + 1]);
+			}
+		}
+		for (let i = 0, j = 0; i < n && j < m;) {
+			if (key(a1[i]) === key(b1[j])) {
+				pairs.push([i, j]);
+				i++;
+				j++;
+			} else if (L[(i + 1) * (m + 1) + j] >= L[i * (m + 1) + j + 1]) i++;
+			else j++;
+		}
+	}
+	const inOurs = new Set(A.map(key)); // (a line moved elsewhere in ours isn't brought in twice)
+	const out = [];
+	for (let k = 0; k < s; k++) out.push(both(A[k], B[k]));
+	let i = 0;
+	let j = 0;
+	for (const [pi, pj] of [...pairs, [n, m]]) {
+		while (i < pi) out.push(a1[i++]);
+		while (j < pj) {
+			const line = b1[j++];
+			if (!inOurs.has(key(line))) out.push(line);
+		}
+		if (pi < n) {
+			out.push(both(a1[pi], b1[pj]));
+			i = pi + 1;
+			j = pj + 1;
+		}
+	}
+	for (let k = 0; k < e; k++) out.push(both(A[A.length - e + k], B[B.length - e + k]));
+	return front + out.join("\n");
+}
+
+// A short fingerprint of a note's text: whether it has changed since.
+function textSum(text) {
+	let h = 0x811c9dc5;
+	for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+	return `${(h >>> 0).toString(36)}.${text.length}`;
+}
+
+// `theirs` with the Keep title `ours` has (the rest of its properties its own).
+function withTitleOf(ours, theirs) {
+	const props = text => {
+		const info = obsidian.getFrontMatterInfo(text);
+		return [info, (info.exists ? obsidian.parseYaml(info.frontmatter) : null) ?? {}];
+	};
+	const mine = props(ours)[1];
+	const [info, other] = props(theirs);
+	if (mine[TITLE_PROPERTY] === other[TITLE_PROPERTY]) return theirs;
+	if (mine[TITLE_PROPERTY] === undefined) delete other[TITLE_PROPERTY];
+	else other[TITLE_PROPERTY] = mine[TITLE_PROPERTY];
+	const yaml = Object.keys(other).length ? obsidian.stringifyYaml(other) : "";
+	return (yaml ? `---\n${yaml}---\n` : "") + (info.exists ? theirs.slice(info.contentStart) : theirs);
+}
+
+// Whether `theirs` is a copy of the note `ours` (most of its lines are there), not a new note
+// that happens to have its former name.
+function sameNoteCopies(ours, theirs) {
+	const lines = text => text.split("\n").map(line => line.replace(/^(\s*[-*+] \[)[^\]](\])/, "$1 $2").trim()).filter(line => line.length > 3 && line !== "---");
+	const have = new Set(lines(ours));
+	const theirLines = lines(theirs);
+	return theirLines.length >= 3 && theirLines.filter(line => have.has(line)).length / theirLines.length >= 0.5;
 }
 
 const ownEdit = Annotation.define(); // our own edits must not trigger sorting again
@@ -2193,7 +2289,36 @@ function checklistExtension(plugin) {
 		}
 	});
 
-	return [decorations, currentItem, notePlaceholder, linkTitles, cursorAfterHistory, keepPropertiesClosed, keepCursorOut, keepPropertiesFirst, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, keepTickedInput, tickAlong, newItemHere, keepItemLines, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
+	// A line break typed (Enter, Return, pasted...) into a line, on a phone: the whole line is
+	// written anew (the same text). For 0.7 s after a tap, Obsidian's phone app only shifts what
+	// it draws in place of "[ ]", links, "**"... along with a change: a line break that came into
+	// one of them broke the whole editor down (as in listChange). Rewritten, the line is drawn
+	// anew. (Highest: it runs after every other filter.)
+	const wholeLineBreaks = Prec.highest(EditorState.transactionFilter.of(tr => {
+		if (!obsidian.Platform.isMobile || !tr.docChanged || !tr.isUserEvent("input")) return tr;
+		const doc = tr.startState.doc;
+		const ranges = [];
+		let inLine = false;
+		tr.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+			const from = doc.lineAt(fromA).from;
+			const to = doc.lineAt(toA).to;
+			if ((from < fromA || to > toA) && inserted.toString().includes("\n")) inLine = true;
+			const last = ranges[ranges.length - 1];
+			if (last && from <= last.to) last.to = Math.max(last.to, to);
+			else ranges.push({ from, to });
+		});
+		if (!inLine) return tr;
+		const changes = ranges.map(({ from, to }) => ({ from, to, insert: tr.newDoc.sliceString(tr.changes.mapPos(from, -1), tr.changes.mapPos(to, 1)) }));
+		return {
+			changes,
+			selection: tr.newSelection,
+			effects: tr.effects,
+			scrollIntoView: tr.scrollIntoView,
+			annotations: tr.annotations ?? [Transaction.userEvent.of(tr.annotation(Transaction.userEvent))],
+		};
+	}));
+
+	return [wholeLineBreaks, decorations, currentItem, notePlaceholder, linkTitles, cursorAfterHistory, keepPropertiesClosed, keepCursorOut, keepPropertiesFirst, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, keepTickedInput, tickAlong, newItemHere, keepItemLines, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
 }
 
 // ----- settings tab -------------------------------------------------------------------------
@@ -2286,6 +2411,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		this.boardFilter = { text: "", tag: null, reminders: false, matches: null };
 		this.registerEditorExtension(checklistExtension(this));
 		this.watchTitles();
+		this.watchRenames();
 		// A tab, and the window's title, name a note by its title too (see setTitle).
 		const markdownProto = obsidian.MarkdownView.prototype;
 		const hadOwn = Object.prototype.hasOwnProperty.call(markdownProto, "getDisplayText");
@@ -2885,22 +3011,95 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		await this.editProperties(file, fm => {
 			fm[TITLE_PROPERTY] = title; // "" = no title (the file keeps its name)
 		});
-		// The file gets its name from the note's first title only (a new note, still "Untitled"),
-		// never again after: renamed, a note another device has edits of that haven't synced yet
-		// comes back there under its old name - two notes, each edited on its own (Obsidian Sync
-		// keeps a changed file over another device's rename). Later titles are the Keep title.
+		// The file's name follows the title (as far as a file name can hold it; another note
+		// with that name: "Name 2"). Renamed while another device still had changes of it that
+		// hadn't synced, the note comes back there under its former name: those changes are then
+		// added to it, and the copy goes (see healReturned).
 		const name = this.nameFor(title);
-		if (name && name !== file.basename && this.placeholderName(file.basename)) {
-			const path = obsidian.normalizePath(`${file.parent?.path ?? ""}/${name}.md`);
-			if (!this.app.vault.getAbstractFileByPath(path)) {
-				this.renamingForTitle = path;
-				try {
-					await this.app.fileManager.renameFile(file, path);
-				} finally {
-					this.renamingForTitle = null;
-				}
-			}
+		if (!name || name === file.basename) return;
+		const folder = file.parent?.path ?? "";
+		let path = obsidian.normalizePath(`${folder}/${name}.md`);
+		for (let i = 2; this.app.vault.getAbstractFileByPath(path) && path !== file.path; i++) path = obsidian.normalizePath(`${folder}/${name} ${i}.md`);
+		if (path === file.path) return;
+		this.renamingForTitle = path;
+		try {
+			await this.app.fileManager.renameFile(file, path);
+		} finally {
+			this.renamingForTitle = null;
 		}
+	}
+
+	// Notes renamed (here, or on another device - the settings sync): where they were, for a
+	// month. Obsidian Sync keeps a note that another device changed before a rename reached it:
+	// it comes back under its former name, a second copy of the note. Then the note gets what
+	// was changed there and the copy goes to the trash (see healReturned).
+	watchRenames() {
+		const month = 30 * 24 * 3600 * 1000;
+		this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+			if (!(file instanceof obsidian.TFile) || file.extension !== "md" || !this.app.workspace.layoutReady) return;
+			// Not from "Untitled" (a new note's first title): another device has hardly changed a note
+			// that new, and the next new note is "Untitled" again - never to be taken for a copy.
+			if (this.placeholderName(oldPath.split("/").pop().replace(/\.md$/i, ""))) return;
+			const now = Date.now();
+			const renames = (this.settings.renames ?? []).filter(r => now - r.at < month && r.from !== oldPath && r.from !== file.path);
+			for (const r of renames) if (r.to === oldPath) r.to = file.path; // (renamed again: it's here now)
+			// The note's text as it was renamed: whether it has changed here since.
+			const record = { from: oldPath, to: file.path, at: now };
+			const view = this.editorOf(file);
+			if (view) record.sum = textSum(view.editor.cm.state.doc.toString());
+			renames.push(record);
+			this.settings.renames = renames.slice(-300);
+			if (view) void this.saveSharedSettings();
+			else void this.app.vault.read(file).then(text => { record.sum = textSum(text); }, () => {}).then(() => this.saveSharedSettings());
+		}));
+		this.registerEvent(this.app.vault.on("create", file => {
+			if (file instanceof obsidian.TFile && file.extension === "md" && this.app.workspace.layoutReady) {
+				window.setTimeout(() => void this.healReturned(file), 3000); // (once the sync has written it)
+			}
+		}));
+		this.app.workspace.onLayoutReady(() => window.setTimeout(() => {
+			for (const r of this.settings.renames ?? []) {
+				const file = this.app.vault.getAbstractFileByPath(r.from);
+				if (file instanceof obsidian.TFile) void this.healReturned(file);
+			}
+		}, 5000));
+	}
+
+	async healReturned(file) {
+		if (this.app.vault.getAbstractFileByPath(file.path) !== file) return;
+		const record = (this.settings.renames ?? []).find(r => r.from === file.path && Date.now() - r.at < 30 * 24 * 3600 * 1000);
+		const note = record && this.app.vault.getAbstractFileByPath(record.to);
+		if (!(note instanceof obsidian.TFile) || note === file) return;
+		// A copy the sync brought back was made when the note was (Obsidian Sync keeps that time);
+		// a new note given the former name - a new "Untitled", say - wasn't: never taken for one.
+		if (Math.abs(file.stat.ctime - note.stat.ctime) > 2000) return;
+		// That copy missed the renames since: its links to renamed notes lead to them again.
+		const returned = this.relinkRenamed(await this.app.vault.read(file), file);
+		if (!sameNoteCopies(await this.app.vault.read(note), returned)) return;
+		// Not changed here since the rename: the copy is the note as it is now (lines deleted there
+		// stay deleted) - with the note's title. Changed on both: everything of both.
+		await this.editNote(note, text => (record.sum && textSum(text) === record.sum ? withTitleOf(text, returned) : mergeCopies(text, returned)));
+		await this.app.fileManager.trashFile(file);
+		new obsidian.Notice(`"${this.titleOf(note) || note.basename}" came back under its former name, from a device that had changed it before the new name reached it: those changes are in the note now (the copy is in the trash).`, 15000);
+	}
+
+	// Links to notes renamed (that a copy from before the renames still has): to their new names.
+	relinkRenamed(text, except) {
+		const moved = new Map();
+		for (const r of this.settings.renames ?? []) {
+			const to = this.app.vault.getAbstractFileByPath(r.to);
+			const from = r.from.replace(/\.md$/i, "");
+			const name = from.split("/").pop();
+			const there = this.app.metadataCache.getFirstLinkpathDest(name, "");
+			if (!(to instanceof obsidian.TFile) || (there && there !== except)) continue;
+			moved.set(name.toLowerCase(), to.basename);
+			moved.set(from.toLowerCase(), to.path.replace(/\.md$/i, ""));
+		}
+		if (!moved.size) return text;
+		return text.replace(/(!?\[\[)([^\]|#^\n]+)([#^][^\]|\n]*)?(\|[^\]\n]*)?\]\]/g, (all, open, target, sub, alias) => {
+			const to = moved.get(target.trim().replace(/\.md$/i, "").toLowerCase());
+			return to ? `${open}${to}${sub ?? ""}${alias ?? ""}]]` : all;
+		});
 	}
 
 	// ----- below the note: labels and "Edited ..." (like Keep) ---------------------------------

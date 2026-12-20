@@ -87,7 +87,7 @@
 	}
 
 	const DO = { look: 4, type: 6, tickOpen: 4, tickCard: 6, pin: 2, color: 2, outside: 4, outsideOpen: 4, switch: 3, drag: 3, search: 2, newNote: 2, tab: 1, rename: 1, newTitled: 3, propsTyping: 3,
-		retitle: 2, outsideRename: 2, outsideDelete: 1 };
+		retitle: 2, outsideRename: 2, outsideDelete: 1, comeBack: 2 };
 	const gone = new Set(); // notes another device renamed away or deleted: they never come back here
 	// A note's text: its properties first and whole, nothing glued to a "---" ("" if not).
 	const broken = text => {
@@ -254,18 +254,30 @@
 				return broken(text) || await untouched();
 			}
 			case "retitle": {
-				// A new title for a note with a name: the note keeps its file (renamed, the same note
-				// edited on another device before it synced came back as a second note).
-				const path = file.path;
+				// A new title renames the note's file (as far as a file name can hold it).
 				const wrong = await open(file);
 				if (wrong) return wrong;
-				const title = `Title ${Math.floor(r() * 1e6)}/${Math.floor(r() * 100)}`;
+				const title = `Card ${Math.floor(r() * 1e6)}/${Math.floor(r() * 100)}`;
 				await p.setTitle(file, title);
 				await sleep(400);
-				if (file.path !== path) return `a new title renamed the note (${path} -> ${file.path})`;
+				if (!file.basename.startsWith(p.nameFor(title))) return `a new title didn't rename the note (${file.basename} for "${title}")`;
 				// (Obsidian reads the properties back a moment after they're saved.)
 				if (!await until(() => p.titleOf(file) === title, 2500)) return `a new title isn't the note's title ("${p.titleOf(file)}" instead of "${title}")`;
 				return await close() ?? await untouched(file);
+			}
+			case "comeBack": {
+				// Renamed here while another device still had changes of it: it comes back there under
+				// its former name (Obsidian Sync) - the changes go into the note, the copy goes.
+				const was = file.path;
+				const text = await app.vault.read(file);
+				await p.setTitle(file, `Card ${Math.floor(r() * 1e6)} renamed`);
+				await sleep(500);
+				if (file.path === was) return "a new title didn't rename the note";
+				// (written as Obsidian Sync does: with the note's creation time)
+				await app.vault.adapter.write(was, text.replace(/\n*$/, "\n") + "- [ ] changed elsewhere\n", { ctime: file.stat.ctime, mtime: Date.now() });
+				if (!await until(async () => !(await app.vault.adapter.exists(was)), 9000)) return "a note that came back under its former name stays a second copy";
+				if (!(await app.vault.read(file)).includes("changed elsewhere")) return "what was changed on the other device got lost";
+				return await untouched(file);
 			}
 			case "outsideRename": case "outsideDelete": {
 				// Another device renamed or deleted it (Obsidian Sync does it underneath), maybe while
