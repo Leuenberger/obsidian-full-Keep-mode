@@ -111,12 +111,22 @@
 		};
 		const random = x => tappable(x.line, x.line.from + startOf(x.line.text) + Math.round(action.b * (x.line.length - startOf(x.line.text))));
 		const section = sel => [...cm.contentDOM.querySelectorAll(`.fkm-ghost-child ${sel}`)];
+		let whole = false; // (one item's line selected, checkbox and all)
 		const select = () => {
 			const other = at(rows, action.c);
-			const from = random(row);
+			let from = random(row);
 			// (Like a tap, a selection's end is never in the middle of marks out of sight: a finger
 			// can't put it there.)
-			const to = tappable(other.line, other.line.from + startOf(other.line.text) + Math.round(action.d * (other.line.length - startOf(other.line.text))));
+			let to = tappable(other.line, other.line.from + startOf(other.line.text) + Math.round(action.d * (other.line.length - startOf(other.line.text))));
+			// Or as a triple click does (a whole line), Shift+Down (whole lines, up to the start of the
+			// next) and Shift+Right at a line's end (just that).
+			const how = action.a * 20 % 1;
+			const [low, high] = [cm.state.doc.lineAt(Math.min(from, to)), cm.state.doc.lineAt(Math.max(from, to))];
+			const nextStart = Math.min(high.to + 1, cm.state.doc.length);
+			if (how < 0.1) [from, to] = [row.line.from, row.line.to];
+			else if (how < 0.2) [from, to] = [low.from, nextStart];
+			else if (how < 0.3) [from, to] = [Math.min(from, to), nextStart];
+			whole = how < 0.1 && startOf(row.line.text) > 0;
 			cm.focus();
 			cm.dispatch({ selection: { anchor: from, head: to }, userEvent: "select.pointer" });
 			const sel = cm.state.selection.main;
@@ -202,13 +212,15 @@
 			}
 			case "selectType": {
 				if (!select()) return null;
-				// (Half the time typed like a keyboard does: through the browser, which changes what's drawn first.)
+				// (Half the time typed like a keyboard does: announced first - the editor can do it itself
+				// then - else done by the browser, which changes what's drawn first.)
 				if (action.a < 0.5) {
 					await sleep(40); // (a selection is on the screen before anyone types over it)
-					document.execCommand("insertText", false, "Q");
+					const said = new InputEvent("beforeinput", { inputType: "insertText", data: "Q", bubbles: true, cancelable: true });
+					if (cm.contentDOM.dispatchEvent(said)) document.execCommand("insertText", false, "Q");
 				}
 				else cm.dispatch(cm.state.replaceSelection("Q"), { userEvent: "input.type" });
-				return { what: "selectType", brings: "Q" };
+				return { what: "selectType", brings: "Q", whole };
 			}
 			case "selectEnter": if (!select()) return null; press(cm, "Enter"); return { what: "selectDelete" };
 			case "props": {
@@ -226,7 +238,15 @@
 					() => p.setLabel(file, "Lbl", action.b < 0.5),
 					() => p.togglePin(view),
 				][Math.floor(action.c * 4)];
+				// (Pinned or not, and its title, as the note's text says now, not as Obsidian last read it, maybe
+				// in the session before: or the same session comes out differently each time.)
+				const pinned = /^---\n(?:.*\n)*?keep_pinned: true\n/.test(between);
+				p.isPinned = f => (f === file ? pinned : Object.getPrototypeOf(p).isPinned.call(p, f));
+				const titled = /^---\n(?:.*\n)*?keep_title: (.*)\n/.exec(between.slice(0, between.indexOf("\n---\n", 3) + 5));
+				p.titleOf = f => (f === file ? (titled ? titled[1].replace(/^"(.*)"$/, "$1") : file.basename) : Object.getPrototypeOf(p).titleOf.call(p, f));
 				const done = change();
+				delete p.isPinned;
+				delete p.titleOf;
 				if (action.d < 0.5) await sleep(Math.round(action.d * 60));
 				const now = cmOf();
 				now.dispatch(now.state.replaceSelection("R"), { userEvent: "input.type", scrollIntoView: true });
@@ -496,7 +516,8 @@
 				let blanks = 0;
 				for (let k = before.line - 1; further && k > inItem.line && !a.lines[k - 1]; k--) blanks++;
 				if (empty && !fresh && after.row !== before.row + (further && did.what !== "shiftEnter" ? -blanks : 1)) return `Enter moved the cursor ${after.row - before.row} rows`;
-				return grew("blocks", "Enter split a list") ?? grew("loose", "Enter left a line without indentation") ?? grew("broken", "Enter broke a checkbox");
+				// (A selection can take the empty line above a text along, which is the item's then.)
+				return grew("blocks", "Enter split a list") ?? (empty ? grew("loose", "Enter left a line without indentation") : null) ?? grew("broken", "Enter broke a checkbox");
 			case "backspace": case "delete":
 				if (come) return `deleting brought "${come}"`;
 				if (empty && [...gone].length > 1) return `one key press deleted "${gone}"`;
@@ -509,6 +530,7 @@
 				if (did.what === "selectCut" && bag(did.cut) !== bag(gone)) return `Cut put "${letters(did.cut)}" in the clipboard but took "${gone}" away`;
 				if (missing(come, brings)) return `deleting a selection brought "${come}"`;
 				if (missing(a.out, b.out)) return `deleting a selection also deleted ticked items, out of sight ("${missing(a.out, b.out)}")`;
+				if (did.whole && b.items.length !== a.items.length) return `typing over an item's line took its checkbox away (${a.items.length} -> ${b.items.length} items)`;
 				return grew("broken", "deleting a selection broke a checkbox");
 			case "paste":
 				if (empty && gone) return `pasting lost "${gone}"`;

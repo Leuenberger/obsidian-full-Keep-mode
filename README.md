@@ -98,7 +98,9 @@ whenever you want it.
   untouched, it's thrown away.
 - **Notes** have pin, colour, reminder and archive buttons in the top bar,
   hidden properties, and their labels and "Edited …" below the text.
-- **Keep titles** can have characters a file name can't ("Sept/Oct 2026").
+- **Keep titles** can have characters a file name can't ("Sept/Oct 2026"). The
+  note's file is renamed with its title, also when the title was changed in the
+  properties or on another device.
 - **Links between notes** are Obsidian's `[[links]]` (type `[[` to pick a
   note). In a pop-up, a link opens the linked note right there; back returns to
   the note you came from, then to the board.

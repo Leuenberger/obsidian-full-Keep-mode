@@ -22,7 +22,7 @@ import urllib.request
 
 import websocket
 
-PORT = 9222
+PORT = int(os.environ.get("FKM_PORT", "9222"))
 FOLDER = "Full Keep Mode tests"
 # The tests run in a vault of their own, never in a vault with real notes: open it in
 # Obsidian next to yours (its window title names it). FKM_VAULT picks another one.
@@ -644,8 +644,37 @@ def main():
               got == "- [ ] A\n- [x] B\n- [ ] new" and displayed() == "A\nnew\n--\n✓B", (repr(got), displayed()))
         got = then("- [x] A\n", "", types("n", "ew"))
         check("…also if every item is ticked", got == "- [x] A\n- [ ] new", repr(got))
+        got = then("- [x] A\n\n\t- [x] B\n\t- [x] C\n", "- [x] A\n", types("n", "ew"))
+        check("…between it and an indented list: that one's items don't become the new item's", got == "- [x] A\n- [ ] new\n\n\t- [x] B\n\t- [x] C\n", repr(got))
+        got = then("- [x] A\n\n- [ ] B\n", "- [x] A\n", types("n", "ew"))
+        check("…between two lists alike: they become one", got == "- [x] A\n- [ ] new\n- [ ] B\n", repr(got))
         got = then("- [x] A", "", types("n", "ew"))
         check("…and with no line under the list", got == "- [x] A\n- [ ] new", repr(got))
+        # What's selected starts or ends in front of an item's text: a triple click (the whole line),
+        # Shift+Right at a line's end (the start of the next line), whole lines, the whole note.
+        def over(note, start, end, *pieces):
+            def do():
+                ob.js(PRELUDE + f"""const cm = window.__tcLeaf.view.editor.cm; const d = cm.state.doc.toString(); const a = d.indexOf({json.dumps(start)});
+                    cm.dispatch({{ selection: {{ anchor: a, head: {json.dumps(end)} === null ? d.length : d.indexOf({json.dumps(end or "")}, a) }}, userEvent: 'select' }}); await wait(80);""")
+                (types(*pieces) if pieces else lambda: key("Backspace", 8))()
+            return then(note, "", do)
+        three = "- [ ] A\n- [x] B\n- [ ] C\n- [ ] D\n"
+        got = [over("- [ ] A\n- [ ] C\n- [ ] D\n", "- [ ] C", "\n", "n", "ew"), over("- [ ] A\n- [ ] C\n- [ ] D\n", "- [ ] C", "\n")]
+        check("an item's whole line typed over (or deleted): its checkbox stays",
+              got == ["- [ ] A\n- [ ] new\n- [ ] D\n", "- [ ] A\n- [ ] \n- [ ] D\n"], got)
+        got = [over("- [ ] A\n- [ ] C\n- [ ] D\n", "\n- [ ] C", "- [ ] C", "n", "ew"), over("- [ ] A\n- [ ] C\n- [ ] D\n", "\n- [ ] C", "- [ ] C")]
+        check("the line break between two items typed over (or deleted): one item, no \"- [ ]\" in its text",
+              got == ["- [ ] AnewC\n- [ ] D\n", "- [ ] AC\n- [ ] D\n"], got)
+        got = [over("- [ ] A\n- [ ] C\n- [ ] D\n", "- [ ] C", "- [ ] D", "n", "ew"), over("- [ ] A\n- [ ] C\n- [ ] D\n", "- [ ] C", "- [ ] D")]
+        check("whole lines typed over: an item with what's typed; deleted: gone",
+              got == ["- [ ] A\n- [ ] new\n- [ ] D\n", "- [ ] A\n- [ ] D\n"], got)
+        got = [over(three, "- [ ] A", "\n- [ ] D", "n", "ew"), over("- [ ] A\n- [ ] C", "- [ ] A", None, "n", "ew"), over("- [ ] A\n- [ ] C", "- [ ] A", None)]
+        check("…with a ticked item out of sight in between: it stays; the whole note: all of it",
+              got == ["- [ ] new\n- [x] B\n- [ ] D\n", "new", ""], got)
+        # (Changed by the browser alone, as a phone's word suggestion can be: it took the line break after it along.)
+        got = then("- [ ] A b\n\n- [ ] C\n", "", lambda: ob.js(PRELUDE + """const cm = window.__tcLeaf.view.editor.cm;
+            cm.dispatch({ selection: { anchor: 7, head: 10 }, userEvent: 'select' }); await wait(80); document.execCommand('insertText', false, 'Q'); await wait(100);"""))
+        check("a selection that ends on an empty line, typed over by the browser: the item below stays one", got == "- [ ] AQ\n- [ ] C\n", repr(got))
         got = then("- [x] A", "", lambda: key("Backspace", 8))
         check("…where Backspace doesn't touch the ticked item", got == "- [x] A", repr(got))
         got = then("- [ ] A\n", "", types("-", " plain"))
@@ -943,6 +972,65 @@ def main():
               not healed["backBoth"] and healed["textBoth"] == "---\nkeep_title: Heal both new\n---\n- [ ] milk\n- [x] bread\n- [ ] butter\n- [ ] jam\n- [ ] eggs\n- [ ] tea\n", healed)
         check("…a new note given the former name is left as it is", healed["keptNew"], healed)
         check("…and the next new note, \"Untitled\" again, too", healed["keptUntitled"], healed)
+
+        # A title changed some other way (here: on a device whose version doesn't rename, brought by the
+        # sync; in the properties): the file's name follows, links too, and no title is lost.
+        long_title = "A title much longer than any file name can be, so that its name has to be cut somewhere: here or there"
+        follow = ob.js(PRELUDE + r"""const p = app.plugins.plugins['full-keep-mode']; const a = app.vault.adapter; const F2 = FOLDER;
+            const make = (name, text) => app.vault.create(F2 + '/' + name + '.md', text);
+            const until = async (ok, ms = 5000) => { for (const t = Date.now(); Date.now() - t < ms;) { if (await ok()) return true; await wait(100); } return false; };
+            const usual = p.followAfter; p.followAfter = 1200;
+            try {
+                const plain = await make('Follow old', 'Some text\nand more\n'); // (no title of its own yet, like the "Contacts" note)
+                const prop = await make('Follow prop', '---\nkeep_title: Follow prop\n---\nText\n');
+                const long = await make('Follow long', '---\nkeep_title: Follow long\n---\nText\n');
+                const same = await make('Follow 11 59', '---\nkeep_title: "Follow 11:59"\n---\nText\n');
+                const apart = await make('Follow apart', '---\nkeep_title: Something else\n---\nText\n'); // (never matched, title not changed)
+                const half = await make('Follow half', '---\nkeep_title: Follow half\n---\nline one\nline two\nline three\n');
+                const link = await make('Follow link', '[[Follow old]]\n'); await wait(1500);
+                await a.write(plain.path, "---\nkeep_title: Follow (don't remember)\n---\nSome text\nand more\n");
+                await app.fileManager.processFrontMatter(prop, fm => { fm.keep_title = 'Follow p'; }); await wait(500);
+                const early = prop.basename; // (still being typed)
+                await app.fileManager.processFrontMatter(prop, fm => { fm.keep_title = 'Follow prop new'; });
+                await app.fileManager.processFrontMatter(long, fm => { fm.keep_title = """ + json.dumps(long_title) + r"""; });
+                await app.fileManager.processFrontMatter(same, fm => { fm.keep_title = 'Follow 11:59!'; });
+                await app.vault.process(apart, t => t + 'More text\n');
+                // Renamed on another device: the new name is there, the former one not yet gone.
+                const moved = '---\nkeep_title: Follow half new\n---\nline one\nline two\nline three\n';
+                await a.write(F2 + '/Follow half new.md', moved, { ctime: half.stat.ctime, mtime: Date.now() });
+                await a.write(half.path, moved, { ctime: half.stat.ctime, mtime: Date.now() });
+                await until(() => plain.basename !== 'Follow old' && prop.basename !== 'Follow prop' && long.basename !== 'Follow long');
+                await wait(2000);
+                // Still being written in (on the other device): not yet. Obsidian closed meanwhile: after the start.
+                const busy = await make('Follow busy', 'Text\n'); await wait(700);
+                await a.write(busy.path, '---\nkeep_title: Follow quiet\n---\nText\n');
+                let typing = '';
+                for (let i = 0; i < 4; i++) { await wait(700); await app.vault.process(busy, t => t + 'more\n'); typing = busy.basename; }
+                p.followTimers.forEach(timer => clearTimeout(timer)); p.followTimers.clear(); // (closed...)
+                await wait(1600);
+                const closed = busy.basename;
+                p.resumeFollows(); // (...and started again)
+                await until(() => busy.basename !== 'Follow busy');
+                await wait(300);
+                const out = { typing, closed, quiet: busy.basename, left: app.loadLocalStorage('full-keep-mode-names-to-follow'),
+                    plain: plain.basename, link: (await app.vault.read(link)).trim(), early, prop: prop.basename,
+                    long: long.basename === p.nameFor(p.titleOf(long)) && long.basename.length > 40, longTitle: p.titleOf(long),
+                    same: same.basename, apart: apart.basename, half: half.basename,
+                    halves: app.vault.getMarkdownFiles().filter(f => f.basename.startsWith('Follow half')).map(f => f.basename).sort() };
+                return out;
+            } finally {
+                p.followAfter = usual;
+                for (const f of app.vault.getMarkdownFiles()) if (f.path.startsWith(F2 + '/Follow ')) await app.vault.trash(f, true);
+            }""")
+        check("a title changed on a device that doesn't rename: the file's name follows here, and links to it",
+              follow["plain"] == "Follow (don't remember)" and follow["link"] == "[[Follow (don't remember)]]", follow)
+        check("…changed in the properties: too, once it's typed", follow["early"] == "Follow prop" and follow["prop"] == "Follow prop new", follow)
+        check("…a title longer than a file name: the name is cut, the title stays whole", follow["long"] and follow["longTitle"] == long_title, follow)
+        check("…not when the name says the same already, nor when the title didn't change", follow["same"] == "Follow 11 59" and follow["apart"] == "Follow apart", follow)
+        check("…nor when another device's rename is only half here: no second note", follow["half"] == "Follow half" and follow["halves"] == ["Follow half", "Follow half new"], follow)
+
+        check("…not while the note is still being written in; and after a restart if Obsidian was closed before",
+              [follow["typing"], follow["closed"], follow["quiet"], follow["left"]] == ["Follow busy", "Follow busy", "Follow quiet", None], follow)
 
         print("Import from Google Keep")
         export = {

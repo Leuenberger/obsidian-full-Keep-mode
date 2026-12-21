@@ -87,7 +87,7 @@
 	}
 
 	const DO = { look: 4, type: 6, tickOpen: 4, tickCard: 6, pin: 2, color: 2, outside: 4, outsideOpen: 4, switch: 3, drag: 3, search: 2, newNote: 2, tab: 1, rename: 1, newTitled: 3, propsTyping: 3,
-		retitle: 2, outsideRename: 2, outsideDelete: 1, comeBack: 2 };
+		retitle: 2, retitleElsewhere: 2, outsideRename: 2, outsideDelete: 1, comeBack: 2 };
 	const gone = new Set(); // notes another device renamed away or deleted: they never come back here
 	// A note's text: its properties first and whole, nothing glued to a "---" ("" if not).
 	const broken = text => {
@@ -264,6 +264,25 @@
 				// (Obsidian reads the properties back a moment after they're saved.)
 				if (!await until(() => p.titleOf(file) === title, 2500)) return `a new title isn't the note's title ("${p.titleOf(file)}" instead of "${title}")`;
 				return await close() ?? await untouched(file);
+			}
+			case "retitleElsewhere": {
+				// Another device changed the title but not the file's name (an older version of the
+				// plugin does): it comes with the sync, and the name follows here - one note, all its text.
+				const text = await app.vault.read(file);
+				const title = `Card ${Math.floor(r() * 1e6)} elsewhere`;
+				const body = text.replace(/^---\n[\s\S]*?\n---\n/, "");
+				const props = text.slice(0, text.length - body.length).split("\n").slice(1, -2).filter(line => !line.startsWith("keep_title:"));
+				const now = ["---", `keep_title: ${title}`, ...props, "---", ""].join("\n") + body;
+				const usual = p.followAfter;
+				p.followAfter = 600;
+				try {
+					await app.vault.adapter.write(file.path, now, { ctime: file.stat.ctime, mtime: Date.now() });
+					if (!await until(() => file.basename === title, 8000)) return `a title changed on another device didn't rename the note (${file.basename} for "${title}")`;
+				} finally {
+					p.followAfter = usual;
+				}
+				if (await app.vault.read(file) !== now) return "a note renamed after its title lost or changed text";
+				return await untouched(file);
 			}
 			case "comeBack": {
 				// Renamed here while another device still had changes of it: it comes back there under

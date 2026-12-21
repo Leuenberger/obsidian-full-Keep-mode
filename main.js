@@ -1577,8 +1577,12 @@ function checklistExtension(plugin) {
 		const inner = unit.useTab ? "\t".repeat(top.depth + 1) : " ".repeat(unit.tabSize * (top.depth + 1));
 		const lines = [isItem ? first : `${top.indent}${top.bullet} [ ] ${first.trimStart()}`,
 			...more.map(text => (parseTask(text, unit) || isIndented(text) ? text : inner + text))];
-		const at = under ? line.from : doc.line(block.toLine).to;
-		const insert = (under ? "" : "\n") + lines.join("\n");
+		// An indented list right below stays a list of its own - the empty line stays, between them:
+		// its items would become sub-items of the new one, and ticked ones come up into sight.
+		const below = under && line.number < doc.lines ? parseTask(doc.line(line.number + 1).text, unit) : null;
+		const above = !under || below && below.depth > (parseTask(lines[0], unit)?.depth ?? 0);
+		const at = !above ? line.from : under ? line.from - 1 : doc.line(block.toLine).to;
+		const insert = (above ? "\n" : "") + lines.join("\n");
 		return {
 			changes: { from: at, insert },
 			selection: { anchor: at + insert.length - typed.afterCursor },
@@ -1620,8 +1624,31 @@ function checklistExtension(plugin) {
 		return [tr, { changes: { from: now.from, insert: "\n" }, sequential: true }];
 	});
 
+	// What replacing `from`-`to` with `insert` comes to when what's selected starts or ends in
+	// front of an item's text (a triple click takes the whole line, Shift+Right at a line's end
+	// goes to the start of the next): the text is replaced, the "- [ ]" is not part of it. Taken
+	// along, the item lost its checkbox; cut off from its line, a "- [ ]" stayed in the text.
+	//  - the whole note, whole lines deleted, or replaced by whole lines: that's fine
+	//  - whole lines typed over: one item with what's typed, the line after stays its own
+	//  - the end in front of the next item's text: that text joins what's before the selection
+	const besideBoxes = (doc, from, to, insert) => {
+		const first = doc.lineAt(from);
+		const last = doc.lineAt(to);
+		const text = textStart(doc, first);
+		const nextText = textStart(doc, last);
+		const atStart = text !== null ? from < text : from === first.from;
+		const wholeLines = atStart && to === last.from && last.number > first.number;
+		const linesIn = insert.endsWith("\n");
+		if (last.number > first.number && from <= bodyStart(doc) && to === doc.length) return { from, to };
+		if (wholeLines && (!insert || linesIn)) return { from: first.from, to };
+		if (atStart && text !== null) from = parseTask(insert.split("\n")[0], indentUnit(app)) ? first.from : text;
+		if (nextText !== null && to < nextText) to = linesIn ? last.from : wholeLines ? to - 1 : nextText;
+		return { from: Math.min(from, to), to };
+	};
+
 	// Deleting what's selected - typing over it, Enter, a paste, Backspace, Delete, Cut -
-	// leaves the ticked items in it, out of sight, as they are (see keptTicked).
+	// leaves the ticked items in it, out of sight, as they are (see keptTicked), and the
+	// checkboxes at its ends (see besideBoxes).
 	const keepTicked = EditorState.transactionFilter.of(tr => {
 		if (!tr.docChanged || !(tr.isUserEvent("input") || tr.isUserEvent("delete"))) return tr;
 		if (tr.annotation(ownEdit) || tr.annotation(tickedEdit) || tr.annotation(clickEdit)) return tr;
@@ -1630,13 +1657,30 @@ function checklistExtension(plugin) {
 		if (!ranges.length || !livePreview(state) || !enabledFor(state)) return tr;
 		const unit = indentUnit(app);
 		const s = settings();
+		const dents = tr.isUserEvent("input.indent") || tr.isUserEvent("delete.dedent");
 		const parts = [];
 		tr.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
 			const selected = ranges.some(range => fromA < range.to && toA > range.from);
-			parts.push({ fromA, toA, insert: inserted.toString(), hit: selected ? keptTicked(state.doc, fromA, toA, unit, s) : null });
+			const insert = inserted.toString();
+			// (Not a change of another kind while text is selected: its lines outdented, say.)
+			// Changed by the browser (a word suggested on a phone, say), a selection that ends on an
+			// empty line takes the line break after it along: not that one.
+			const replaced = !dents && toA > fromA ? ranges.find(range => fromA >= range.from && fromA < range.to
+				&& (toA === range.to || toA === range.to + 1 && !state.doc.lineAt(range.to).length)) : null;
+			let { from, to } = replaced ? besideBoxes(state.doc, fromA, replaced.to, insert) : { from: fromA, to: toA };
+			const hit = selected ? keptTicked(state.doc, from, to, unit, s) : null;
+			if (replaced && hit && hit.from < hit.to && (hit.from !== from || hit.to !== to)) Object.assign(hit, besideBoxes(state.doc, hit.from, hit.to, insert));
+			if (hit) ({ from, to } = hit);
+			parts.push({ fromA, toA, from, to, insert, hit, replaced });
 		});
 		const hits = parts.filter(part => part.hit);
-		if (!hits.length) return tr;
+		if (!hits.length) {
+			if (!parts.some(part => part.from !== part.fromA || part.to !== part.toA)) return tr;
+			if (parts.every(part => part.from === part.to && !part.insert)) return []; // (only a "- [ ]" was selected)
+			const changes = ChangeSet.of(parts.map(({ from, to, insert }) => ({ from, to, insert })), state.doc.length);
+			const cursors = ranges.map(range => EditorSelection.cursor(changes.mapPos(parts.find(part => part.replaced === range)?.to ?? range.to, 1)));
+			return { changes, selection: EditorSelection.create(cursors), userEvent: tr.annotation(Transaction.userEvent), scrollIntoView: true };
+		}
 		const [part] = hits;
 		const { hit } = part;
 		const clipped = hit.from !== part.fromA || hit.to !== part.toA;
@@ -1652,20 +1696,24 @@ function checklistExtension(plugin) {
 		return [done, { changes: placeTicked(doc, end, hit.kept, unit), sequential: true }];
 	});
 
-	// Typing (or deleting) over what's selected when ticked items out of sight are in it: done
-	// here, not by the browser - it changed what's drawn first, and what the editor read back
-	// from that could bring in a "- [ ]" of the items drawn around them (an extra empty item).
+	// Typing (or deleting) over what's selected when it goes over several lines, or a checkbox
+	// is at its ends: done here, not by the browser - it changed what's drawn first, and what
+	// the editor read back from that could bring in a "- [ ]" of the items drawn around ticked
+	// ones out of sight (an extra empty item), or lack the line break after an empty line (the
+	// next item's "- [ ]" was in the text then).
 	const keepTickedInput = EditorView.domEventHandlers({
 		beforeinput(event, view) {
 			const { state } = view;
 			const sel = state.selection;
 			if (sel.ranges.length > 1 || sel.main.empty || view.composing || !livePreview(state) || !enabledFor(state)) return false;
-			if (!keptTicked(state.doc, sel.main.from, sel.main.to, indentUnit(app), settings())) return false;
 			const type = event.inputType;
 			let insert;
 			if (type === "insertText" || type === "insertReplacementText") insert = event.data ?? event.dataTransfer?.getData("text/plain") ?? "";
 			else if (type.startsWith("delete")) insert = "";
 			else return false; // (Enter, a paste: handled by their own keys and events)
+			const { from, to } = sel.main;
+			const beside = besideBoxes(state.doc, from, to, insert);
+			if (beside.from === from && beside.to === to && state.doc.lineAt(from).number === state.doc.lineAt(to).number) return false;
 			event.preventDefault();
 			view.dispatch(state.replaceSelection(insert), { userEvent: insert ? "input.type" : "delete.selection", scrollIntoView: true });
 			return true;
@@ -2590,7 +2638,8 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		// A note with a Keep title renamed elsewhere (file list, Obsidian's title): the title follows.
 		// Not when the new name is still the title's own file name - the same words, only spaces
 		// or characters a file name can't hold differ ("11:59" in the title, "11 59" in the
-		// name): a title has characters a name can't, and a name tidied up must not lose them.
+		// name), or it's a long title cut: a title has characters a name can't, and must not
+		// lose them.
 		this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
 			if (!(file instanceof obsidian.TFile) || file.extension !== "md" || this.renamingForTitle === file.path) return;
 			const oldName = oldPath.split("/").pop().replace(/\.md$/, "");
@@ -2599,8 +2648,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			// "rename" runs (sometimes, e.g. after a restart): then read it there.
 			const cache = this.app.metadataCache.getFileCache(file) ?? this.app.metadataCache.getCache(oldPath);
 			const title = cache?.frontmatter?.[TITLE_PROPERTY];
-			const words = text => String(text).normalize("NFC").replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
-			if (typeof title === "string" && words(title) !== words(file.basename)) {
+			if (typeof title === "string" && !this.nameSays(file.basename, title)) {
 				void this.editProperties(file, fm => {
 					fm[TITLE_PROPERTY] = file.basename;
 				});
@@ -2954,7 +3002,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		const title = this.titleOf(file);
 		sizer.addClass("fkm-has-title");
 		// The note's title is here: Obsidian's bar above doesn't show the file's name as a second
-		// one (a new title doesn't rename the file - see setTitle - so the two could differ).
+		// one (a file name can't hold every title, so the two can differ).
 		view.containerEl.addClass("fkm-titled");
 		const el = old ?? createDiv({ cls: "fkm-title inline-title", attr: { contenteditable: "plaintext-only", spellcheck: "false", "data-placeholder": "Title" } });
 		if (!old) {
@@ -3011,10 +3059,14 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		await this.editProperties(file, fm => {
 			fm[TITLE_PROPERTY] = title; // "" = no title (the file keeps its name)
 		});
-		// The file's name follows the title (as far as a file name can hold it; another note
-		// with that name: "Name 2"). Renamed while another device still had changes of it that
-		// hadn't synced, the note comes back there under its former name: those changes are then
-		// added to it, and the copy goes (see healReturned).
+		await this.nameAfterTitle(file, title);
+	}
+
+	// The file's name follows the title (as far as a file name can hold it; another note
+	// with that name: "Name 2"). Renamed while another device still had changes of it that
+	// hadn't synced, the note comes back there under its former name: those changes are then
+	// added to it, and the copy goes (see healReturned).
+	async nameAfterTitle(file, title) {
 		const name = this.nameFor(title);
 		if (!name || name === file.basename) return;
 		const folder = file.parent?.path ?? "";
@@ -3027,6 +3079,56 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		} finally {
 			this.renamingForTitle = null;
 		}
+	}
+
+	// Whether a file name says what the title says: the same words (only spaces or characters a
+	// file name can't hold differ), or as much of a long title as a file name holds.
+	nameSays(name, title) {
+		const words = text => String(text).normalize("NFC").replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
+		return words(name) === words(title) || words(name) === words(this.nameFor(String(title)));
+	}
+
+	// A title changed some other way than in the note's title line here - in its properties, by
+	// another program, or on another device whose version of this plugin doesn't rename (it
+	// comes with the sync): the file's name follows too. Once the note has been left alone for a
+	// while, not at once: a device that does rename has brought the new name by then, a title
+	// being typed in the properties is finished, and nobody is writing in the note on the other
+	// device (renamed under it, it would come back there as a second note). Phones wait longer:
+	// a computer that's on does it first.
+	nameFollowsSoon(file) {
+		const timers = this.followTimers ??= new Map();
+		window.clearTimeout(timers.get(file));
+		timers.set(file, window.setTimeout(() => {
+			timers.delete(file);
+			this.rememberFollows();
+			void this.nameFollows(file);
+		}, this.followAfter ?? (obsidian.Platform.isMobile ? 120000 : 30000)));
+		this.rememberFollows();
+	}
+
+	// Obsidian closed before that: done after the next start.
+	rememberFollows() {
+		const paths = [...(this.followTimers?.keys() ?? [])].map(file => file.path);
+		this.app.saveLocalStorage?.("full-keep-mode-names-to-follow", paths.length ? paths : null);
+	}
+
+	resumeFollows() {
+		for (const path of this.app.loadLocalStorage?.("full-keep-mode-names-to-follow") ?? []) {
+			const file = this.app.vault.getAbstractFileByPath(path);
+			if (file instanceof obsidian.TFile) this.nameFollowsSoon(file);
+		}
+	}
+
+	async nameFollows(file) {
+		if (!this.settings.keepTitles || this.app.vault.getAbstractFileByPath(file.path) !== file) return;
+		const title = this.titleOf(file);
+		if (!title || this.nameSays(file.basename, title)) return;
+		// The note under its new name is there already (renamed on another device; the sync hasn't
+		// taken the former one away yet): not a second one.
+		const there = this.app.vault.getAbstractFileByPath(obsidian.normalizePath(`${file.parent?.path ?? ""}/${this.nameFor(title)}.md`));
+		if (there instanceof obsidian.TFile && Math.abs(there.stat.ctime - file.stat.ctime) <= 2000
+			&& sameNoteCopies(await this.app.vault.read(there), await this.app.vault.read(file))) return;
+		await this.nameAfterTitle(file, title);
 	}
 
 	// Notes renamed (here, or on another device - the settings sync): where they were, for a
@@ -4588,7 +4690,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			const whole = FullKeepModePlugin.nameKey(String(linktext).split("|")[0]);
 			const named = this.app.vault.getMarkdownFiles().filter(f => FullKeepModePlugin.nameKey(f.basename) === whole);
 			if (named.length === 1) return named[0];
-			// A note's title (its file keeps its name when the title changes): the note with it.
+			// A note's title (its file's name can differ): the note with it.
 			const titled = this.settings.keepTitles ? this.app.vault.getMarkdownFiles().filter(f => FullKeepModePlugin.nameKey(this.titleOf(f)) === whole) : [];
 			return titled.length === 1 ? titled[0] : null;
 		}
@@ -4599,9 +4701,8 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			?? found.find(f => (f.parent?.path ?? "") === source) ?? found[0];
 	}
 
-	// What a link to a note shows: the note's title, like everywhere else - a new title no
-	// longer renames the note's file (renamed, the same note edited on another device came back
-	// as a second note), so the name written in the link is the file's. Null: the link shows
+	// What a link to a note shows: the note's title, like everywhere else (the name written in
+	// the link is the file's, which can't hold every character of it). Null: the link shows
 	// what's written (no such note, no title, a heading or block of a note, the same words).
 	linkTitle(linktext, sourcePath) {
 		linktext = String(linktext ?? "").trim();
@@ -4616,9 +4717,14 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	watchTitles() {
 		this.titlesVersion = 0;
 		const seen = new Map();
+		const known = new WeakMap(); // (file -> its title as Obsidian last read it)
 		const check = file => {
 			if (!(file instanceof obsidian.TFile) || file.extension !== "md") return;
 			const title = this.titleOf(file);
+			const cached = !!this.app.metadataCache.getFileCache(file);
+			// (Not when Obsidian has only now read the note: its title was that before.)
+			if (this.followTimers?.has(file) || known.has(file) && known.get(file) !== title && title) this.nameFollowsSoon(file);
+			if (cached) known.set(file, title);
 			if (seen.has(file.path) && seen.get(file.path) !== title) {
 				this.titlesVersion++;
 				window.clearTimeout(this.titlesTimer);
@@ -4630,7 +4736,12 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			}
 			seen.set(file.path, title);
 		};
-		this.app.workspace.onLayoutReady(() => this.app.vault.getMarkdownFiles().forEach(file => seen.set(file.path, this.titleOf(file))));
+		this.app.workspace.onLayoutReady(() => this.app.vault.getMarkdownFiles().forEach(file => {
+			seen.set(file.path, this.titleOf(file));
+			if (this.app.metadataCache.getFileCache(file)) known.set(file, this.titleOf(file));
+		}));
+		this.app.workspace.onLayoutReady(() => this.resumeFollows());
+		this.register(() => this.followTimers?.forEach(timer => window.clearTimeout(timer)));
 		this.registerEvent(this.app.metadataCache.on("changed", check));
 		this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
 			if (!seen.has(oldPath)) return;
