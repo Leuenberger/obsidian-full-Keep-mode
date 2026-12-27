@@ -2678,6 +2678,9 @@ function checklistExtension(plugin) {
 			const taskDepths = tasks.filter(Boolean).map(t => t.depth);
 			const top = taskDepths.length ? Math.min(...taskDepths) : 0;
 			const before = line.number === item.line ? state.doc.sliceString(line.from, sel.from).replace(TASK_RE.test(line.text) ? /^[ \t]*[-*+] \[.\] ?/ : /^/, "") : "x";
+			// At the start of an item's further line, pasted items begin right there: on a line of
+			// their own, they'd leave an empty one behind (which ends the list, if it isn't indented).
+			const onto = tasks[0] && line.number > item.line && state.selection.ranges.length === 1 && !state.doc.sliceString(line.from, sel.from).trim();
 			let depth = item.depth; // the level of the item the next plain lines belong to
 			const out = lines.map((l, i) => {
 				const task = tasks[i];
@@ -2685,13 +2688,14 @@ function checklistExtension(plugin) {
 					const level = Math.min(item.depth + Math.max(0, task.depth - top), cap);
 					if (i === 0 && !before.trim()) return task.text; // into the (empty) item at the cursor
 					depth = level;
-					return `${i === 0 ? "\n" : ""}${pad(level)}${task.bullet} [${task.mark}] ${task.text}`;
+					return `${i === 0 && !onto ? "\n" : ""}${pad(level)}${task.bullet} [${task.mark}] ${task.text}`;
 				}
 				if (i === 0) return l.trim();
 				return pad(depth + 1) + l.trim();
 			});
 			event.preventDefault();
-			view.dispatch(state.replaceSelection(out.join("\n")), { userEvent: "input.paste", scrollIntoView: true });
+			const insert = out.join("\n");
+			view.dispatch(onto ? { changes: { from: line.from, to: sel.to, insert }, selection: { anchor: line.from + insert.length } } : state.replaceSelection(insert), { userEvent: "input.paste", scrollIntoView: true });
 			return true;
 		},
 	});

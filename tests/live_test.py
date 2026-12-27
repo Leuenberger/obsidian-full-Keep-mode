@@ -855,6 +855,17 @@ def main():
         lefts = ob.js("""return [...window.__tcLeaf.view.editor.cm.contentDOM.querySelectorAll('.cm-line.fkm-item .fkm-gap')].map(g => g.getBoundingClientRect().right);""")
         check("a heading in an item starts where the other items' texts do", len(lefts) == 2 and abs(lefts[0] - lefts[1]) < 0.6, lefts)
 
+        # Items pasted at the start of an item's further line begin right there (they left an empty
+        # line behind, which ended the list where the line wasn't indented).
+        got = []
+        for name, text, at in (("loose", "- [ ] A\nloose\n", 8), ("indented", "- [ ] A\n\tmore\n- [ ] B\n", 9), ("empty", "- [ ] A\n\t\n- [ ] B\n", 9), ("inside", "- [ ] A\n\tmore\n", 11)):
+            open_note(f"paste at a further line {name}", text)
+            got.append(ob.js(PRELUDE + """const cm = window.__tcLeaf.view.editor.cm; cm.focus(); cm.dispatch({ selection: { anchor: AT } }); await wait(60);
+                const data = new DataTransfer(); data.setData('text/plain', '- [ ] P1\\n- [ ] P2'); cm.contentDOM.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })); await wait(150);
+                return cm.state.doc.toString();""".replace("AT", str(at))))
+        check("items pasted at the start of an item's further line leave no empty line behind",
+              got == ["- [ ] A\n- [ ] P1\n- [ ] P2loose\n", "- [ ] A\n- [ ] P1\n- [ ] P2more\n- [ ] B\n", "- [ ] A\n- [ ] P1\n- [ ] P2\n- [ ] B\n", "- [ ] A\n\tmo\n- [ ] P1\n- [ ] P2re\n"], got)
+
         # A long ticked section draws only the rows near the screen (hundreds drawn at once held a
         # phone up for a second and more whenever it came into sight), wherever it's scrolled to.
         long_note = "- [ ] Open\n" + "".join(f"- [x] Done {i}" + (" and quite a few more words, so that it goes on in a second line, or on a narrow screen in a third or a fourth one" if i % 7 == 0 else "") + "\n"
