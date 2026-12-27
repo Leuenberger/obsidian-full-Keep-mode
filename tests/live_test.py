@@ -858,11 +858,11 @@ def main():
         # Items pasted at the start of an item's further line begin right there (they left an empty
         # line behind, which ended the list where the line wasn't indented).
         got = []
-        for name, text, at in (("loose", "- [ ] A\nloose\n", 8), ("indented", "- [ ] A\n\tmore\n- [ ] B\n", 9), ("empty", "- [ ] A\n\t\n- [ ] B\n", 9), ("inside", "- [ ] A\n\tmore\n", 11)):
-            open_note(f"paste at a further line {name}", text)
+        for case, start_text, cursor_at in (("loose", "- [ ] A\nloose\n", 8), ("indented", "- [ ] A\n\tmore\n- [ ] B\n", 9), ("empty", "- [ ] A\n\t\n- [ ] B\n", 9), ("inside", "- [ ] A\n\tmore\n", 11)):
+            open_note(f"paste at a further line {case}", start_text)
             got.append(ob.js(PRELUDE + """const cm = window.__tcLeaf.view.editor.cm; cm.focus(); cm.dispatch({ selection: { anchor: AT } }); await wait(60);
                 const data = new DataTransfer(); data.setData('text/plain', '- [ ] P1\\n- [ ] P2'); cm.contentDOM.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })); await wait(150);
-                return cm.state.doc.toString();""".replace("AT", str(at))))
+                return cm.state.doc.toString();""".replace("AT", str(cursor_at))))
         check("items pasted at the start of an item's further line leave no empty line behind",
               got == ["- [ ] A\n- [ ] P1\n- [ ] P2loose\n", "- [ ] A\n- [ ] P1\n- [ ] P2more\n- [ ] B\n", "- [ ] A\n- [ ] P1\n- [ ] P2\n- [ ] B\n", "- [ ] A\n\tmo\n- [ ] P1\n- [ ] P2re\n"], got)
 
