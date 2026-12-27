@@ -888,7 +888,7 @@ function glide(view, spec, { lineNow = null, from = null, ticks = false, keepPla
 		// Gone from its place (not only out of sight now, scrolled).
 		for (const [key, part] of old) {
 			const [kind, n] = key.split(" ");
-			if (part.copy && !after.has(key) && !(kind === "row" ? rowOf(view, Number(n)) : lineOf(view, Number(n)))) left.push(part);
+			if (part.copy && !after.has(key) && !(kind === "row" ? hasRow(view, Number(n)) : lineOf(view, Number(n)))) left.push(part);
 		}
 		for (const part of left.slice(0, 12)) if (part.copy) {
 			const box = part.copy.querySelector(".task-list-item-checkbox");
@@ -907,13 +907,14 @@ function glide(view, spec, { lineNow = null, from = null, ticks = false, keepPla
 	}
 }
 
-// A line's element in the list, and its row in the ticked section (null: it's not there).
+// A line's element in the list (null: it's not there), and whether it's in the ticked section.
 function lineOf(view, n) {
 	const { node } = view.domAtPos(view.state.doc.line(n).from);
 	const el = (node.nodeType === 3 ? node.parentElement : node)?.closest?.(".cm-line");
 	return el && view.state.doc.lineAt(view.posAtDOM(el)).number === n ? el : null;
 }
-const rowOf = (view, n) => [...view.contentDOM.querySelectorAll(".fkm-ghost-item")].find(row => !row.fkmRow.ghost && row.fkmRow.line === n) ?? null;
+const hasRow = (view, n) => [...view.contentDOM.querySelectorAll(".fkm-ticked-section")]
+	.some(dom => dom.fkmSection.groups.some(rows => rows.some(row => !row.ghost && row.line === n)));
 
 // The change that makes a checklist of `items` out of the one at `block` (null: none), and
 // where the cursor is then.
@@ -1248,11 +1249,18 @@ function checklistExtension(plugin) {
 		.replace(/\\([!-/:-@[-`{-~])/g, "$1");
 	const rawText = row => [row.text, ...row.extra].join("\n");
 	const displayText = (row, view) => [row.text, ...row.extra].map(md => shownText(md, view)).join("\n");
+	// A long section draws only the groups near the screen and keeps the others' room free:
+	// hundreds of rows drawn at once, whenever the section came into sight, held up a phone for
+	// a second or more - scrolling there, the note's text was gone that long.
+	const MANY_ROWS = 60; // up to so many, all are drawn
+	const AROUND = 1000; // px drawn above and below the screen
+	const groupHeights = new WeakMap(); // editor -> { width, font, of: what a group looks like -> its height }
 	class TickedSection extends WidgetType {
 		constructor(count, groups) {
 			super();
 			this.count = count;
 			this.groups = groups;
+			this.long = groups.reduce((sum, rows) => sum + rows.length, 0) > MANY_ROWS;
 			this.key = JSON.stringify([count, groups, plugin.titlesVersion]); // (a linked note's title shown in a row may have changed)
 			// The rows without their text: while a ticked item's text is being edited, the
 			// section stays as it is as long as this is the same.
@@ -1265,7 +1273,11 @@ function checklistExtension(plugin) {
 			const el = createDiv({ cls: "fkm-ticked-section" });
 			el.fkmShape = this.shape;
 			el.createDiv({ cls: "fkm-ticked-label", text: this.label() });
-			for (const rows of this.groups) el.appendChild(this.drawGroup(rows, view));
+			el.fkmFrom = 0;
+			// (Where it is on screen isn't known yet: from the top, for now - see follow.)
+			let to = this.groups.length;
+			if (this.long) for (let rows = to = 0; rows < MANY_ROWS / 2; to++) rows += this.groups[to].length;
+			this.show(el, view, 0, to);
 			// Clicks on the section don't move the editor's cursor (but the text of a ticked
 			// item can be clicked into).
 			el.addEventListener("mousedown", event => {
@@ -1282,6 +1294,125 @@ function checklistExtension(plugin) {
 		// What a group looks like (not which lines of the note it shows).
 		groupKey(rows) {
 			return JSON.stringify([rows.map(({ line, ...row }) => row), plugin.titlesVersion]);
+		}
+		get keys() {
+			return this.groupKeys ??= this.groups.map(rows => this.groupKey(rows));
+		}
+		// Draw the groups from `from` up to `to` (without it). Those there already stay.
+		show(dom, view, from, to) {
+			const label = dom.querySelector(".fkm-ticked-label");
+			const there = new Map(); // what a group looks like -> the groups there that look so
+			for (const group of dom.querySelectorAll(":scope > .fkm-ghost-group")) {
+				if (there.has(group.fkmKey)) there.get(group.fkmKey).push(group);
+				else there.set(group.fkmKey, [group]);
+			}
+			const groups = this.groups.slice(from, to);
+			const kept = groups.map((rows, i) => there.get(this.keys[from + i])?.shift() ?? null);
+			for (const rest of there.values()) rest.forEach(group => group.remove());
+			// The room of those that aren't drawn.
+			const height = (first, end) => {
+				let sum = 0;
+				for (let i = first; i < end; i++) sum += this.heightOf(view, i);
+				return sum;
+			};
+			for (const [side, px] of [["above", height(0, from)], ["below", height(to, this.groups.length)]]) {
+				let room = dom.querySelector(`:scope > .fkm-room-${side}`);
+				if (!px) room?.remove();
+				else {
+					room ??= createDiv({ cls: `fkm-room-${side}` });
+					room.style.height = `${px}px`;
+					if (!room.parentElement) {
+						if (side === "above") label.after(room);
+						else dom.appendChild(room);
+					}
+				}
+			}
+			let at = (dom.querySelector(":scope > .fkm-room-above") ?? label).nextSibling;
+			groups.forEach((rows, i) => {
+				const group = kept[i] ?? this.drawGroup(rows, view);
+				if (group === at) at = at.nextSibling;
+				else dom.insertBefore(group, at);
+				[...group.children].forEach((el, k) => { el.fkmRow = rows[k]; });
+			});
+			dom.fkmSection = this;
+			dom.fkmFrom = from;
+			dom.fkmTo = to;
+		}
+		// How high a group is: as measured when it was drawn, or reckoned from its text.
+		heightOf(view, i) {
+			const known = groupHeights.get(view);
+			const height = known?.of.get(this.keys[i]);
+			if (height !== undefined) return height;
+			const rows = this.groups[i];
+			if (!known) return 4 + rows.length * 30;
+			const { gap, row, line, room, step, pen } = known;
+			let sum = gap;
+			for (const { text, extra, level } of rows) {
+				const lines = [text, ...extra].reduce((n, md) => n + Math.max(1, Math.ceil(pen.measureText(shownText(md, view)).width / Math.max(40, room - level * step))), 0);
+				sum += row + (lines - 1) * line;
+			}
+			known.of.set(this.keys[i], sum);
+			return sum;
+		}
+		// The heights of the groups drawn. With another width or text size, the ones known are void.
+		measure(dom, view) {
+			const groups = [...dom.querySelectorAll(":scope > .fkm-ghost-group")];
+			const text = dom.querySelector(".fkm-ghost-text");
+			if (!text) return;
+			const style = getComputedStyle(text);
+			const width = dom.clientWidth;
+			let known = groupHeights.get(view);
+			if (known?.width !== width || known.font !== style.font) {
+				const el = text.closest(".fkm-ghost-item");
+				const pad = getComputedStyle(el);
+				const step = el.querySelector(".fkm-indent-step")?.getBoundingClientRect().width || 30;
+				const pen = document.createElement("canvas").getContext("2d");
+				pen.font = style.font;
+				known = { width, font: style.font, of: new Map(), pen, step, line: parseFloat(style.lineHeight) || 20,
+					room: el.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight) + el.fkmRow.level * step,
+					gap: parseFloat(getComputedStyle(groups[0]).marginTop) || 0,
+					row: Math.min(...[...dom.querySelectorAll(".fkm-ghost-item")].map(item => item.getBoundingClientRect().height)) };
+				groupHeights.set(view, known);
+			}
+			for (const group of groups) known.of.set(group.fkmKey, group.getBoundingClientRect().height + known.gap);
+		}
+		// Scrolled (or changed): draw what's near the screen now. What's on the screen stays where it is.
+		follow(dom, view) {
+			if (!this.long || !dom.isConnected || !dom.offsetHeight) return;
+			const { fkmFrom: from, fkmTo: to } = dom;
+			const box = view.scrollDOM.getBoundingClientRect();
+			const top = Math.max(box.top, 0);
+			const bottom = Math.min(box.bottom, dom.ownerDocument.defaultView.innerHeight);
+			const at = dom.getBoundingClientRect();
+			if (at.bottom < top - AROUND || at.top > bottom + AROUND) return;
+			const drawn = [...dom.querySelectorAll(":scope > .fkm-ghost-group")];
+			const near = AROUND / 2;
+			if (drawn.length && (from === 0 || drawn[0].getBoundingClientRect().top < top - near)
+				&& (to === this.groups.length || drawn[drawn.length - 1].getBoundingClientRect().bottom > bottom + near)) return;
+			this.measure(dom, view);
+			let y = dom.querySelector(".fkm-ticked-label").getBoundingClientRect().bottom;
+			let first = null;
+			let end = this.groups.length;
+			for (let i = 0; i < this.groups.length; i++) {
+				if (y > bottom + AROUND) {
+					end = i;
+					break;
+				}
+				y += this.heightOf(view, i);
+				if (first === null && y > top - AROUND) first = i;
+			}
+			first ??= Math.max(0, end - 1);
+			end = Math.max(end, first + 1);
+			// The row being edited stays.
+			if (dom.querySelector(".is-editing")) [first, end] = [Math.min(first, from), Math.max(end, to)];
+			const still = drawn.find(group => group.getBoundingClientRect().bottom > top);
+			const was = still?.getBoundingClientRect().top;
+			this.show(dom, view, first, end);
+			if (still?.isConnected && at.top < top) {
+				const moved = still.getBoundingClientRect().top - was;
+				if (Math.abs(moved) >= 0.5) view.scrollDOM.scrollTop += moved;
+			}
+			view.requestMeasure();
 		}
 		label() {
 			return `${this.count} ticked item${this.count === 1 ? "" : "s"}`;
@@ -1358,21 +1489,24 @@ function checklistExtension(plugin) {
 			if (!editing) {
 				const label = dom.querySelector(".fkm-ticked-label");
 				if (!label) return false;
-				const keys = this.groups.map(rows => this.groupKey(rows));
-				const known = new Map(); // what a group looks like -> the groups there that look so
-				for (const group of dom.querySelectorAll(":scope > .fkm-ghost-group")) {
-					if (known.has(group.fkmKey)) known.get(group.fkmKey).push(group);
-					else known.set(group.fkmKey, [group]);
+				let from = 0;
+				let to = this.groups.length;
+				if (this.long) {
+					// The same groups as before, more or less (see follow).
+					const drawn = dom.querySelector(":scope > .fkm-ghost-group");
+					if (dom.fkmFrom > 0) {
+						// (Several can look the same: the nearest one.)
+						from = Math.min(dom.fkmFrom, to - 1);
+						for (let k = 0; k < to; k++) {
+							const same = [from - k, from + k].find(i => this.keys[i] === drawn?.fkmKey);
+							if (same === undefined) continue;
+							from = same;
+							break;
+						}
+					}
+					to = Math.min(to, from + Math.max(dom.fkmTo - dom.fkmFrom, MANY_ROWS / 2) + 1);
 				}
-				const kept = keys.map(key => known.get(key)?.shift() ?? null);
-				for (const rest of known.values()) rest.forEach(group => group.remove());
-				let at = label.nextSibling;
-				this.groups.forEach((rows, i) => {
-					const group = kept[i] ?? this.drawGroup(rows, view);
-					if (group === at) at = at.nextSibling;
-					else dom.insertBefore(group, at);
-					[...group.children].forEach((el, k) => { el.fkmRow = rows[k]; });
-				});
+				this.show(dom, view, from, to);
 				label.setText(this.label());
 				dom.fkmShape = this.shape;
 				return true;
@@ -1381,20 +1515,62 @@ function checklistExtension(plugin) {
 			// the text being typed.
 			if (dom.fkmShape !== this.shape) return false;
 			const els = [...dom.querySelectorAll(".fkm-ghost-item")];
-			const rows = this.groups.flat();
+			const groups = this.groups.slice(dom.fkmFrom, dom.fkmTo);
+			const rows = groups.flat();
 			if (els.length !== rows.length) return false;
 			dom.querySelector(".fkm-ticked-label").setText(this.label());
 			els.forEach((el, i) => {
 				el.fkmRow = rows[i];
 				if (el !== editing) el.querySelector(".fkm-ghost-text").textContent = displayText(rows[i], view);
 			});
-			dom.querySelectorAll(":scope > .fkm-ghost-group").forEach((group, i) => { group.fkmKey = this.groupKey(this.groups[i]); });
+			dom.querySelectorAll(":scope > .fkm-ghost-group").forEach((group, i) => { group.fkmKey = this.groupKey(groups[i]); });
+			dom.fkmSection = this;
 			return true;
 		}
 		ignoreEvent() {
 			return true;
 		}
 	}
+
+	// Long ticked sections draw their rows as they come near the screen (see TickedSection).
+	const sectionsFollow = ViewPlugin.fromClass(class {
+		constructor(view) {
+			this.view = view;
+			this.follow = this.follow.bind(this);
+			this.onScroll = event => {
+				if (event.target !== view.scrollDOM && event.target.contains(view.dom)) this.follow(); // (the board, say)
+			};
+			view.scrollDOM.addEventListener("scroll", this.follow, { passive: true });
+			// (Shown again, as when a note is opened once more: drawn before it's seen.)
+			this.resizeObserver = new ResizeObserver(this.follow);
+			this.resizeObserver.observe(view.scrollDOM);
+			this.listen();
+			this.soon();
+		}
+		// (A note can be moved to a window of its own.)
+		listen() {
+			const doc = this.view.dom.ownerDocument;
+			if (doc === this.doc) return;
+			this.doc?.removeEventListener("scroll", this.onScroll, { capture: true });
+			this.doc = doc;
+			doc.addEventListener("scroll", this.onScroll, { capture: true, passive: true });
+		}
+		update(update) {
+			if (update.docChanged || update.viewportChanged || update.geometryChanged || update.transactions.length) this.soon();
+		}
+		soon() {
+			this.view.requestMeasure({ key: this, read: () => null, write: this.follow });
+		}
+		follow() {
+			this.listen();
+			for (const dom of this.view.contentDOM.querySelectorAll(".fkm-ticked-section")) dom.fkmSection.follow(dom, this.view);
+		}
+		destroy() {
+			this.resizeObserver.disconnect();
+			this.view.scrollDOM.removeEventListener("scroll", this.follow);
+			this.doc.removeEventListener("scroll", this.onScroll, { capture: true });
+		}
+	});
 
 	// A link shows the note it leads to by its title (see linkTitle), drawn like the link it is
 	// and opening it - written as it is while the cursor is in it, to edit it.
@@ -2688,7 +2864,7 @@ function checklistExtension(plugin) {
 		};
 	}));
 
-	return [settledFirst, wholeLineBreaks, decorations, currentItem, notePlaceholder, linkTitles, cursorAfterHistory, keepPropertiesClosed, keepCursorOut, keepPropertiesFirst, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, keepTickedInput, tickAlong, newItemHere, keepItemLines, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
+	return [settledFirst, wholeLineBreaks, decorations, currentItem, notePlaceholder, linkTitles, cursorAfterHistory, keepPropertiesClosed, keepCursorOut, keepPropertiesFirst, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, keepTickedInput, tickAlong, newItemHere, keepItemLines, sectionsFollow, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
 }
 
 // ----- settings tab -------------------------------------------------------------------------

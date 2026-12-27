@@ -389,7 +389,25 @@
 		const list = rows.filter(x => x.el.hasClass("fkm-item")).map(x => x.line.number);
 		const expected = now.items.filter(i => !i.hidden).map(i => i.line);
 		if (list.join() !== expected.join()) return `the list shows lines ${list.join()} instead of ${expected.join()}`;
-		const section = [...cm.contentDOM.querySelectorAll(".fkm-ghost-child")].map(el => el.fkmRow.line);
+		// (A long section draws only its rows near the screen: those have to be the right ones, and
+		// nothing on the screen may be left empty. The others count by what it would draw.)
+		const own = rows => rows.filter(row => !row.ghost).map(row => row.line);
+		const section = [];
+		for (const dom of cm.contentDOM.querySelectorAll(".fkm-ticked-section")) {
+			const drawn = [...dom.querySelectorAll(".fkm-ghost-child")].map(el => el.fkmRow.line);
+			const all = dom.fkmSection; // (not in versions before 2.5.44: they draw everything)
+			section.push(...all ? own(all.groups.flat()) : drawn);
+			if (!all) continue;
+			const near = own(all.groups.slice(dom.fkmFrom, dom.fkmTo).flat());
+			if (drawn.join() !== near.join()) return `the ticked section has drawn lines ${drawn.join()} instead of ${near.join()}`;
+			const screen = cm.scrollDOM.getBoundingClientRect();
+			const top = Math.max(screen.top, 0), bottom = Math.min(screen.bottom, window.innerHeight);
+			for (const room of dom.querySelectorAll(":scope > .fkm-room-above, :scope > .fkm-room-below")) {
+				const { top: from, bottom: to } = room.getBoundingClientRect();
+				if (to > top + 1 && from < bottom - 1) return `the ticked section is empty on the screen from ${Math.round(Math.max(from, top))} to ${Math.round(Math.min(to, bottom))}`;
+			}
+			if (!all.long && drawn.length !== own(all.groups.flat()).length) return "a short ticked section isn't drawn whole";
+		}
 		const hidden = now.items.filter(i => i.hidden).map(i => i.line);
 		if (section.join() !== hidden.join()) return `the ticked section shows lines ${section.join()} instead of ${hidden.join()}`;
 		const labels = [...cm.contentDOM.querySelectorAll(".fkm-ticked-label")].reduce((n, el) => n + parseInt(el.textContent, 10), 0);

@@ -855,6 +855,38 @@ def main():
         lefts = ob.js("""return [...window.__tcLeaf.view.editor.cm.contentDOM.querySelectorAll('.cm-line.fkm-item .fkm-gap')].map(g => g.getBoundingClientRect().right);""")
         check("a heading in an item starts where the other items' texts do", len(lefts) == 2 and abs(lefts[0] - lefts[1]) < 0.6, lefts)
 
+        # A long ticked section draws only the rows near the screen (hundreds drawn at once held a
+        # phone up for a second and more whenever it came into sight), wherever it's scrolled to.
+        long_note = "- [ ] Open\n" + "".join(f"- [x] Done {i}" + (" and quite a few more words, so that it goes on in a second line, or on a narrow screen in a third or a fourth one" if i % 7 == 0 else "") + "\n"
+                                            + (f"\t- [x] Sub {i}\n" if i % 5 == 0 else "") for i in range(500)) + "\nText below\n"
+        open_note("long section", long_note)
+        seen = PRELUDE + """const cm = window.__tcLeaf.view.editor.cm; const el = cm.scrollDOM; const frames = async () => { for (let i = 0; i < 4; i++) await new Promise(r => requestAnimationFrame(r)); };
+            const see = () => { const s = cm.contentDOM.querySelector('.fkm-ticked-section'); if (!s) return null; const box = el.getBoundingClientRect(); const rows = [...s.querySelectorAll('.fkm-ghost-item')];
+                const at = r => r.getBoundingClientRect(); const here = rows.filter(r => at(r).bottom > box.top + 2 && at(r).top < box.bottom - 2);
+                const right = rows.every(r => cm.state.doc.line(r.fkmRow.line).text.endsWith('] ' + r.querySelector('.fkm-ghost-text').textContent));
+                const empty = [...s.querySelectorAll('.fkm-room-above, .fkm-room-below')].some(r => at(r).bottom > box.top + 2 && at(r).top < box.bottom - 2);
+                return { drawn: rows.length, right, empty, first: here[0]?.fkmRow.line, y: here[0] && Math.round(at(here[0]).top) }; };
+            """
+        got = ob.js(seen + """const out = [see()]; for (const part of [0.5, 0.9, 0.2]) { el.scrollTop = el.scrollHeight * part; await frames(); out.push(see()); }
+            const before = see(); el.scrollTop -= 200; await frames(); const row = [...cm.contentDOM.querySelectorAll('.fkm-ghost-item')].find(r => r.fkmRow.line === before.first); out.push(Math.round(row.getBoundingClientRect().top) - before.y);
+            const mid = [...cm.contentDOM.querySelectorAll('.fkm-ghost-child')].find(r => r.getBoundingClientRect().top > el.getBoundingClientRect().top + 100); const line = mid.fkmRow.line; const y = el.scrollTop;
+            mid.querySelector('.fkm-delete').click(); await wait(600); out.push(cm.state.doc.lines, line > 50, Math.abs(el.scrollTop - y) <= 1, see()); return out;""")
+        places = [got[0], got[1], got[2], got[3], got[8]]
+        check("a long ticked section: only the rows near the screen are drawn (not all 600), the right ones, no empty place, wherever it's scrolled to",
+              all(p and p["drawn"] < 200 and p["right"] and not p["empty"] for p in places), got)
+        check("…scrolling up in it moves the rows by just as much", abs(got[4] - 200) <= 2, got[4])
+        check("…deleting a row in the middle of it: gone, and the note stays where it's scrolled to", got[5] == long_note.count("\n") + 1 - 1 and got[6] and got[7], got[5:8])
+        # (The pop-up's editor is kept, hidden, and shown again: at the top, without any scrolling.)
+        got = ob.js(PRELUDE + """const P = app.plugins.plugins['full-keep-mode']; const path = 'Full Keep Mode tests/Long section opened twice.md';
+            const f = app.vault.getFileByPath(path) ?? await app.vault.create(path, NOTE); const shut = async () => { [...P.openNotes].forEach(m => m.closeForGood()); await wait(700); };
+            const see = () => { const el = [...document.querySelectorAll('.fkm-note-modal .cm-scroller')].find(e => e.offsetHeight); const s = el?.querySelector('.fkm-ticked-section'); if (!s) return null; const box = el.getBoundingClientRect();
+                return [...s.querySelectorAll('.fkm-room-above, .fkm-room-below')].some(r => { const q = r.getBoundingClientRect(); return q.bottom > box.top + 2 && q.top < box.bottom - 2; }) ? 'empty' : 'drawn'; };
+            try { await P.openNoteOnBoard(f); await wait(1500); const el = [...document.querySelectorAll('.fkm-note-modal .cm-scroller')].find(e => e.offsetHeight); el.scrollTop = el.scrollHeight * 0.5; await wait(400); const down = see(); await shut();
+                const seen = new Set(); let on = true; const look = () => { const x = see(); if (x) seen.add(x); if (on) requestAnimationFrame(() => { const c = new MessageChannel(); c.port1.onmessage = look; c.port2.postMessage(0); }); }; look();
+                await P.openNoteOnBoard(f); await wait(1200); on = false; return [down, ...seen]; }
+            finally { await shut(); await app.fileManager.trashFile(f); }""".replace("NOTE", json.dumps(long_note)))
+        check("…opened again after scrolling down in it: drawn from the first frame on", got == ["drawn", "drawn"], got)
+
         # Ticking is seen: the item fades, the others glide; then everything stands still.
         open_note("movement", "- [ ] A\n- [ ] B\n\t- [ ] B1\n- [x] Done\n- [ ] C\n")
         moved = ob.js(PRELUDE + """const cm = window.__tcLeaf.view.editor.cm; const out = [];
