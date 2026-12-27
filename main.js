@@ -25,7 +25,7 @@
 
 const obsidian = require("obsidian");
 const { EditorView, Decoration, WidgetType, ViewPlugin, keymap } = require("@codemirror/view");
-const { EditorState, EditorSelection, ChangeSet, StateField, StateEffect, Annotation, Prec, Transaction } = require("@codemirror/state");
+const { EditorState, EditorSelection, ChangeSet, StateField, StateEffect, Annotation, Prec, Transaction, Text } = require("@codemirror/state");
 const { isolateHistory } = require("@codemirror/commands");
 const { syntaxTree } = require("@codemirror/language");
 
@@ -559,6 +559,78 @@ function placeTicked(doc, pos, kept, unit) {
 	return { from: after.to, insert: `\n${lines.join("\n")}${apart}` };
 }
 
+// The changes that delete every ticked item of a note's text (with its further lines), like
+// Keep's "Delete ticked items", and how many items that is. Nothing unticked goes: an unticked
+// sub-item of a ticked item stays, one level further out for each item it loses above it - and
+// under no other item than those it was under.
+function tickedDeletion(text, unit) {
+	const lines = text.split("\n");
+	const starts = [];
+	let at = 0;
+	for (const line of lines) {
+		starts.push(at);
+		at += line.length + 1;
+	}
+	// What looks like an item inside a code block is code: part of what it stands in.
+	const code = new Set();
+	let fence = null;
+	lines.forEach((line, i) => {
+		const mark = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+		if (fence) {
+			code.add(i + 1);
+			if (mark && mark[0] === fence[0] && mark.length >= fence.length && !line.trim().slice(mark.length)) fence = null;
+		} else if (mark) fence = mark;
+	});
+	const doc = { lines: lines.length, line: n => ({ text: lines[n - 1] }) };
+	const changes = [];
+	let count = 0;
+	for (const block of findBlocks(doc, unit)) {
+		const above = []; // the items the one at hand is under: { depth, ticked, now: its new depth }
+		const gone = []; // runs of lines to delete
+		let last = false; // was the item before deleted?
+		block.items.forEach((item, i) => {
+			const end = i + 1 < block.items.length ? block.items[i + 1].line - 1 : block.toLine;
+			const isCode = code.has(item.line);
+			if (!isCode) while (above.length && above[above.length - 1].depth >= item.depth) above.pop();
+			const ticked = isCode ? last : item.checked;
+			let now = item.depth;
+			if (ticked) {
+				if (!isCode) count++;
+				const run = gone[gone.length - 1];
+				if (run && run[1] === item.line - 1) run[1] = end;
+				else gone.push([item.line, end]);
+			} else if (!isCode) {
+				const out = above.filter(a => a.ticked).length;
+				if (out) {
+					const parent = above.filter(a => !a.ticked).pop();
+					now = Math.min(item.depth - out, parent ? parent.now + 1 : above[0].depth);
+					const from = starts[item.line - 1];
+					const to = starts[end - 1] + lines[end - 1].length;
+					changes.push({ from, to, insert: renderItem({ ...item, depth: now }, unit) });
+				}
+			}
+			if (!isCode) above.push({ depth: item.depth, ticked, now });
+			last = ticked;
+		});
+		for (const [first, end] of gone) {
+			const before = first > 1 ? lines[first - 2] : "";
+			const after = end < lines.length ? lines[end] : "";
+			const whole = first === block.fromLine && end === block.toLine;
+			let from = starts[first - 1];
+			let to = starts[end - 1] + lines[end - 1].length;
+			// The lines go with one line break - but text above and below a list that's gone
+			// altogether stays apart ("---" right under a text would make it a heading).
+			if (!(whole && before.trim() && after.trim())) {
+				if (end < lines.length) to++;
+				else if (first > 1) from--;
+			}
+			changes.push({ from, to, insert: "" });
+		}
+	}
+	changes.sort((a, b) => a.from - b.from || a.to - b.to);
+	return { changes, count };
+}
+
 // Two copies of one note, each changed on its own (a note renamed on one device while another
 // still had changes of it that hadn't synced: Obsidian Sync keeps those under the former name).
 // One text with everything of both - nothing of either is lost: `ours` gives the properties and
@@ -623,6 +695,16 @@ function mergeCopies(ours, theirs) {
 	return front + out.join("\n");
 }
 
+// The change that makes `text` out of `old` (from the first difference to the last).
+function changeBetween(old, text) {
+	let from = 0;
+	while (from < old.length && from < text.length && old[from] === text[from]) from++;
+	let end = 0;
+	while (end < old.length - from && end < text.length - from && old[old.length - 1 - end] === text[text.length - 1 - end]) end++;
+	if (from === old.length && from === text.length) return ChangeSet.of([], old.length);
+	return ChangeSet.of({ from, to: old.length - end, insert: text.slice(from, text.length - end) }, old.length);
+}
+
 // A short fingerprint of a note's text: whether it has changed since.
 function textSum(text) {
 	let h = 0x811c9dc5;
@@ -659,14 +741,179 @@ const clickEdit = Annotation.define(); // a checkbox or × clicked: not done to 
 const ownSelect = Annotation.define(); // our own selections (Ctrl/Cmd+A) are left as they are
 const refreshEffect = StateEffect.define();
 
-function writeItems(view, block, items, unit) {
+// `from`: where lines were seen last (line number -> their rectangle), for those not at their
+// place in the note (an item being dragged).
+function writeItems(view, block, items, unit, from = null) {
 	const change = listChange(view.state.doc, block, items, unit, view.state.selection);
 	if (!change) return false;
-	const restoreScroll = keepScroll(view);
-	view.dispatch({ ...change, annotations: ownEdit.of(true) });
-	restoreScroll();
+	// Which line each line of the list is now.
+	const now = new Map();
+	let n = block.fromLine;
+	for (const item of items) for (let k = 0; k <= item.extra.length; k++) now.set(item.line + k, n++);
+	glide(view, { ...change, annotations: ownEdit.of(true) }, { lineNow: line => now.get(line) ?? line, from });
 	return true;
 }
+
+// ----- movement: like Keep, what a change moves glides to its new place ---------------------
+
+const GLIDE = { duration: 220, easing: "cubic-bezier(0.2, 0, 0, 1)" };
+const gliding = new WeakMap(); // an element -> its movement
+const glides = new Set(); // the movements going on
+const wantsCalm = () => !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+// Move an element that is at its new place already from where it was (`from`, a rectangle).
+function glideFrom(el, from, to = el.getBoundingClientRect()) {
+	const x = from.left - to.left;
+	const y = from.top - to.top;
+	if (Math.abs(x) < 0.5 && Math.abs(y) < 0.5) return;
+	const move = el.animate([{ transform: `translate(${x}px, ${y}px)` }, { transform: "none" }], GLIDE);
+	gliding.set(el, move);
+	glides.add(move);
+	move.onfinish = move.oncancel = () => glides.delete(move);
+}
+
+// Everything in a note at its place now: what goes by where lines are on screen (a key moving
+// the cursor, a click in the text, a drag) would go wrong with them still on their way.
+function endGlides(view) {
+	for (const move of [...glides]) if (view.dom.contains(move.effect?.target)) move.cancel();
+}
+
+// What a note's editor shows on screen: a key for each line, ticked item, divider... -> the
+// element and its rectangle. The keys tell a line of the list from a row in the ticked section.
+function shownParts(view) {
+	const parts = new Map();
+	const box = view.scrollDOM.getBoundingClientRect();
+	const top = Math.max(box.top, 0);
+	const bottom = Math.min(box.bottom, window.innerHeight);
+	const add = (key, el) => {
+		const rect = el.getBoundingClientRect();
+		if (rect.height && rect.bottom > top && rect.top < bottom) parts.set(key, { el, rect });
+	};
+	let labels = 0;
+	for (const el of view.contentDOM.children) {
+		if (el.hasClass("cm-gap")) continue;
+		const rect = el.getBoundingClientRect();
+		if (rect.bottom <= top || rect.top >= bottom) continue;
+		const section = el.hasClass("fkm-ticked-section") ? el : el.querySelector(".fkm-ticked-section");
+		if (section) {
+			add(`label-${labels++}`, section.querySelector(".fkm-ticked-label"));
+			for (const row of section.querySelectorAll(".fkm-ghost-item")) add(`${row.fkmRow.ghost ? "ghost" : "row"} ${row.fkmRow.line}`, row);
+		} else add(`${el.hasClass("cm-line") ? "line" : "other"} ${view.state.doc.lineAt(view.posAtDOM(el)).number}`, el);
+	}
+	const footer = view.scrollDOM.querySelector(".fkm-note-footer");
+	if (footer) add("footer", footer);
+	return parts;
+}
+
+// A copy of lines of a note, to be shown over it (not in the text: only a picture of them).
+function pictureOf(view, parts) {
+	const first = parts[0];
+	const style = getComputedStyle(first.el);
+	const layer = createDiv({ cls: "fkm-lines-picture", attr: { "aria-hidden": "true" } });
+	for (const name of ["font-family", "font-size", "font-weight", "color"]) layer.style.setProperty(name, style.getPropertyValue(name));
+	for (const { el, copy = el.cloneNode(true) } of parts) {
+		copy.querySelectorAll("[contenteditable]").forEach(part => part.removeAttribute("contenteditable"));
+		copy.style.width = "100%";
+		if (copy.hasClass("fkm-ghost-item")) layer.addClass("fkm-rows-picture");
+		layer.appendChild(copy);
+	}
+	const left = Math.min(...parts.map(part => part.rect.left));
+	layer.style.width = `${first.rect.width}px`;
+	view.dom.appendChild(layer);
+	const at = layer.getBoundingClientRect();
+	layer.style.left = `${left - at.left}px`;
+	layer.style.top = `${first.rect.top - at.top}px`;
+	return layer;
+}
+
+// Make a change in a note, with everything on screen gliding from where it was to where it is
+// then; what goes (ticked: into the ticked section) fades out where it was.
+//  `lineNow`: a line's number after the change (null: gone); left out: from the change itself
+//  `from`: see writeItems
+//  `ticks`: it ticks or unticks items (they're seen ticked, or not, before they go)
+//  `keepPlace`: the note stays scrolled where it is
+function glide(view, spec, { lineNow = null, from = null, ticks = false, keepPlace = true } = {}) {
+	const restoreScroll = keepPlace ? keepScroll(view) : () => {};
+	let before = null;
+	try {
+		if (!wantsCalm() && typeof view.contentDOM.animate === "function" && view.contentDOM.offsetHeight) {
+			before = shownParts(view);
+			for (const [key, part] of before) {
+				gliding.get(part.el)?.cancel(); // (still on its way from the change before: on from there)
+				if (/^(line|row) /.test(key)) part.copy = part.el.cloneNode(true);
+			}
+		}
+	} catch (err) {
+		console.error("[Full Keep Mode] No movement:", err);
+		before = null;
+	}
+	const doc = view.state.doc;
+	const tr = view.state.update(spec);
+	view.dispatch(tr);
+	restoreScroll();
+	if (!before) return;
+	try {
+		const cuts = [];
+		tr.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+			if (!inserted.length) cuts.push([fromA, toA]);
+		}, true);
+		const where = lineNow ?? (n => {
+			const line = doc.line(n);
+			if (cuts.some(([start, end]) => start <= line.from && end >= line.to && end > line.from)) return null;
+			return tr.newDoc.lineAt(tr.changes.mapPos(line.from, 1)).number;
+		});
+		const old = new Map();
+		const left = [];
+		for (const [key, part] of before) {
+			const [kind, n] = key.split(" ");
+			const line = n === undefined ? undefined : Number(n);
+			const now = line === undefined ? undefined : where(line);
+			const rect = kind === "line" && from?.get(line) || part.rect;
+			if (now === null) left.push(part);
+			else old.set(now === undefined ? kind : `${kind} ${now}`, { ...part, rect });
+		}
+		// Dragged from out of sight.
+		for (const [n, rect] of from ?? []) if (!before.has(`line ${n}`)) old.set(`line ${where(n)}`, { rect });
+		const after = shownParts(view);
+		for (const [key, { el, rect }] of after) {
+			const was = old.get(key);
+			if (was) glideFrom(el, was.rect, rect);
+			else {
+				// New here: from the list to the ticked section or back - or only into sight now.
+				const [kind, n] = key.split(" ");
+				const elsewhere = kind === "row" ? old.has(`line ${n}`) : kind === "line" && old.has(`row ${n}`);
+				if (elsewhere || kind === "ghost" || /^label/.test(kind)) el.animate([{ opacity: 0 }, { opacity: 1 }], GLIDE);
+			}
+		}
+		// Gone from its place (not only out of sight now, scrolled).
+		for (const [key, part] of old) {
+			const [kind, n] = key.split(" ");
+			if (part.copy && !after.has(key) && !(kind === "row" ? rowOf(view, Number(n)) : lineOf(view, Number(n)))) left.push(part);
+		}
+		for (const part of left.slice(0, 12)) if (part.copy) {
+			const box = part.copy.querySelector(".task-list-item-checkbox");
+			if (ticks && box) {
+				box.checked = !box.checked;
+				part.copy.toggleClass("fkm-ticked-now", box.checked);
+			}
+			const picture = pictureOf(view, [part]);
+			const fade = picture.animate([{ opacity: 1 }, { opacity: 0 }], { duration: GLIDE.duration, easing: "ease-in" });
+			const done = () => picture.remove();
+			fade.onfinish = done;
+			window.setTimeout(done, GLIDE.duration + 200);
+		}
+	} catch (err) {
+		console.error("[Full Keep Mode] No movement:", err);
+	}
+}
+
+// A line's element in the list, and its row in the ticked section (null: it's not there).
+function lineOf(view, n) {
+	const { node } = view.domAtPos(view.state.doc.line(n).from);
+	const el = (node.nodeType === 3 ? node.parentElement : node)?.closest?.(".cm-line");
+	return el && view.state.doc.lineAt(view.posAtDOM(el)).number === n ? el : null;
+}
+const rowOf = (view, n) => [...view.contentDOM.querySelectorAll(".fkm-ghost-item")].find(row => !row.fkmRow.ghost && row.fkmRow.line === n) ?? null;
 
 // The change that makes a checklist of `items` out of the one at `block` (null: none), and
 // where the cursor is then.
@@ -811,7 +1058,7 @@ function checklistExtension(plugin) {
 		const m = TASK_RE.exec(line.text);
 		if (!m || (m[3] !== " ") !== row.checked || (m[4] ?? "") !== row.text) return;
 		const pos = line.from + m[1].length + 3;
-		view.dispatch({ changes: { from: pos, to: pos + 1, insert: row.checked ? " " : "x" }, userEvent: "input", annotations: clickEdit.of(true) });
+		glide(view, { changes: { from: pos, to: pos + 1, insert: row.checked ? " " : "x" }, userEvent: "input", annotations: clickEdit.of(true) }, { ticks: true, keepPlace: false });
 	};
 
 	// The item on a line, in its checklist.
@@ -856,15 +1103,14 @@ function checklistExtension(plugin) {
 		// The lines go, with one line break.
 		const from = first.from > 0 ? first.from - 1 : first.from;
 		const to = first.from > 0 ? last.to : Math.min(last.to + 1, doc.length);
-		const restoreScroll = keepScroll(view);
-		view.dispatch({ changes: { from, to }, selection: moveCursor ? { anchor: from } : undefined, userEvent: "delete", scrollIntoView: false, annotations: clickEdit.of(true) });
-		restoreScroll();
+		glide(view, { changes: { from, to }, selection: moveCursor ? { anchor: from } : undefined, userEvent: "delete", scrollIntoView: false, annotations: clickEdit.of(true) });
 	};
 
 	const makeGrip = view => {
 		// No aria-label: Obsidian would show it as a tooltip right over the list while dragging.
+		// (Its dots, like the x, are drawn by styles.css: an icon's own elements, in each line,
+		// made a long note slow to scroll - on phones its text came in late.)
 		const el = createSpan({ cls: "fkm-grip" });
-		obsidian.setIcon(el, "grip-vertical");
 		el.addEventListener("pointerdown", event => plugin.startItemDrag(view, el, event));
 		// Phones: no tap-to-focus, no click and no scrolling from touching the grip
 		// (focusing the editor made iOS jump to the cursor, often at the top).
@@ -887,9 +1133,7 @@ function checklistExtension(plugin) {
 		const m = TASK_RE.exec(line.text);
 		if (!m) return;
 		const pos = line.from + m[1].length + 3;
-		const restoreScroll = keepScroll(view);
-		view.dispatch({ changes: { from: pos, to: pos + 1, insert: m[3] === " " ? "x" : " " }, userEvent: "input" });
-		restoreScroll();
+		glide(view, { changes: { from: pos, to: pos + 1, insert: m[3] === " " ? "x" : " " }, userEvent: "input" }, { ticks: true });
 	};
 
 	// Everything in front of an item's text - its indentation, grip, checkbox and the
@@ -925,7 +1169,6 @@ function checklistExtension(plugin) {
 			});
 			// Keep's x, at the right of the line (placed by styles.css).
 			const x = el.createSpan({ cls: "fkm-delete clickable-icon", attr: { "aria-label": "Delete" } });
-			obsidian.setIcon(x, "x");
 			x.addEventListener("mousedown", event => {
 				event.preventDefault(); // neither the cursor nor the keyboard moves
 				event.stopPropagation();
@@ -1022,16 +1265,23 @@ function checklistExtension(plugin) {
 			const el = createDiv({ cls: "fkm-ticked-section" });
 			el.fkmShape = this.shape;
 			el.createDiv({ cls: "fkm-ticked-label", text: this.label() });
-			for (const rows of this.groups) {
-				const group = el.createDiv({ cls: "fkm-ghost-group" });
-				for (const row of rows) this.drawRow(group, row, view);
-			}
+			for (const rows of this.groups) el.appendChild(this.drawGroup(rows, view));
 			// Clicks on the section don't move the editor's cursor (but the text of a ticked
 			// item can be clicked into).
 			el.addEventListener("mousedown", event => {
 				if (!event.target.closest(".fkm-ticked-text")) event.preventDefault();
 			});
 			return el;
+		}
+		drawGroup(rows, view) {
+			const group = createDiv({ cls: "fkm-ghost-group" });
+			group.fkmKey = this.groupKey(rows);
+			for (const row of rows) this.drawRow(group, row, view);
+			return group;
+		}
+		// What a group looks like (not which lines of the note it shows).
+		groupKey(rows) {
+			return JSON.stringify([rows.map(({ line, ...row }) => row), plugin.titlesVersion]);
 		}
 		label() {
 			return `${this.count} ticked item${this.count === 1 ? "" : "s"}`;
@@ -1091,7 +1341,6 @@ function checklistExtension(plugin) {
 				}
 			});
 			const x = el.createSpan({ cls: "fkm-delete clickable-icon", attr: { "aria-label": "Delete" } });
-			obsidian.setIcon(x, "x");
 			x.addEventListener("mousedown", event => event.preventDefault());
 			x.addEventListener("click", event => {
 				event.preventDefault();
@@ -1102,11 +1351,35 @@ function checklistExtension(plugin) {
 				deleteItemLine(view, el.fkmRow.line, false);
 			}, { passive: false });
 		}
-		// Typing in a ticked item's text changes the note, and so the section: it's kept, with
-		// the text being typed, and only brought up to date.
+		// The section stays, with what changed brought up to date: drawn anew with each tick, a
+		// long one took a while.
 		updateDOM(dom, view) {
 			const editing = dom.querySelector(".fkm-ghost-item.is-editing");
-			if (!editing || dom.fkmShape !== this.shape) return false;
+			if (!editing) {
+				const label = dom.querySelector(".fkm-ticked-label");
+				if (!label) return false;
+				const keys = this.groups.map(rows => this.groupKey(rows));
+				const known = new Map(); // what a group looks like -> the groups there that look so
+				for (const group of dom.querySelectorAll(":scope > .fkm-ghost-group")) {
+					if (known.has(group.fkmKey)) known.get(group.fkmKey).push(group);
+					else known.set(group.fkmKey, [group]);
+				}
+				const kept = keys.map(key => known.get(key)?.shift() ?? null);
+				for (const rest of known.values()) rest.forEach(group => group.remove());
+				let at = label.nextSibling;
+				this.groups.forEach((rows, i) => {
+					const group = kept[i] ?? this.drawGroup(rows, view);
+					if (group === at) at = at.nextSibling;
+					else dom.insertBefore(group, at);
+					[...group.children].forEach((el, k) => { el.fkmRow = rows[k]; });
+				});
+				label.setText(this.label());
+				dom.fkmShape = this.shape;
+				return true;
+			}
+			// Typing in a ticked item's text changes the note, and so the section: it's kept, with
+			// the text being typed.
+			if (dom.fkmShape !== this.shape) return false;
 			const els = [...dom.querySelectorAll(".fkm-ghost-item")];
 			const rows = this.groups.flat();
 			if (els.length !== rows.length) return false;
@@ -1115,6 +1388,7 @@ function checklistExtension(plugin) {
 				el.fkmRow = rows[i];
 				if (el !== editing) el.querySelector(".fkm-ghost-text").textContent = displayText(rows[i], view);
 			});
+			dom.querySelectorAll(":scope > .fkm-ghost-group").forEach((group, i) => { group.fkmKey = this.groupKey(this.groups[i]); });
 			return true;
 		}
 		ignoreEvent() {
@@ -1244,7 +1518,12 @@ function checklistExtension(plugin) {
 			});
 			const count = groups.reduce((sum, rows) => sum + rows.filter(row => !row.ghost).length, 0);
 			if (count) {
-				decos.push(Decoration.widget({ widget: new TickedSection(count, groups), block: true, side: 1 }).range(doc.line(block.toLine).to));
+				// In front of the next line, if there is one: hung on the end of the list's last line,
+				// it made the editor of Obsidian 1.16 miss the line break behind it - what was typed in
+				// that line took the break away, and the text below came into the item.
+				const under = block.toLine < doc.lines;
+				const section = Decoration.widget({ widget: new TickedSection(count, groups), block: true, side: under ? -1 : 1 });
+				decos.push(section.range(under ? doc.line(block.toLine + 1).from : doc.line(block.toLine).to));
 			}
 		}
 		return Decoration.set(decos, true);
@@ -1968,10 +2247,10 @@ function checklistExtension(plugin) {
 			this.timers = [250, 1000].map(ms => setTimeout(() => this.measure(view), ms));
 		}
 		update(update) {
-			if (update.docChanged || update.viewportChanged || update.geometryChanged || update.selectionSet
+			if (update.docChanged || update.selectionSet
 				|| update.transactions.some(tr => tr.effects.some(e => e.is(refreshEffect)))) {
 				this.measure(update.view);
-			}
+			} else if (update.viewportChanged || update.geometryChanged) this.measureNew(update.view);
 			// A note loaded (the pop-up's editors load note after note): Obsidian draws its lists a
 			// little later, so measure again then, as when the editor was made.
 			const loaded = tr => {
@@ -1990,11 +2269,35 @@ function checklistExtension(plugin) {
 		destroy() {
 			this.timers.forEach(clearTimeout);
 		}
+		// Scrolling (a long note is measured on and on then, and drawn late for it): only if a
+		// level comes into sight that has no measures yet, or the note's width or text size changed.
+		measureNew(view) {
+			view.requestMeasure({
+				key: this.values,
+				read: v => {
+					if (!v.contentDOM.offsetWidth) return false;
+					const line = v.contentDOM.querySelector(".cm-line.fkm-task");
+					const made = line ? `${v.contentDOM.offsetWidth} ${getComputedStyle(line).fontSize}` : this.made;
+					const known = made === this.made;
+					this.made = made;
+					if (!known) return true;
+					for (let depth = 0; depth <= MAX_STYLED_DEPTH; depth++) {
+						const old = this.values[depth];
+						if (!old && v.contentDOM.querySelector(`.cm-line.fkm-task.fkm-depth-${depth}`)) return true;
+						if ((old?.spacer ?? null) === null && v.contentDOM.querySelector(`.fkm-extra-spacer.fkm-depth-${depth}`)) return true;
+					}
+					return false;
+				},
+				write: (needed, v) => {
+					if (needed) this.measure(v);
+				},
+			});
+		}
 		measure(view) {
 			view.requestMeasure({
 				key: this,
 				read: v => this.read(v),
-				write: ({ gripShift, gripWidth, space, ...found }, v) => {
+				write: ({ gripShift, gripWidth, gripDrop = null, space, ...found }, v) => {
 					if (space && space !== this.space) {
 						this.space = space;
 						v.dom.style.setProperty("--fkm-space", `${space}px`);
@@ -2002,6 +2305,10 @@ function checklistExtension(plugin) {
 					if (gripShift !== null && gripShift !== this.gripShift) {
 						this.gripShift = gripShift;
 						v.dom.style.setProperty("--fkm-grip-shift", `${gripShift}px`);
+					}
+					if (gripDrop !== null && gripDrop !== this.gripDrop) {
+						this.gripDrop = gripDrop;
+						v.dom.style.setProperty("--fkm-grip-drop", `${gripDrop}px`);
 					}
 					if (gripWidth !== null && gripWidth !== this.gripWidth) {
 						this.gripWidth = gripWidth;
@@ -2066,6 +2373,7 @@ function checklistExtension(plugin) {
 			// grip is right below its parent's checkbox. The grip is as wide as that step.
 			let gripShift = null;
 			let gripWidth = null;
+			let gripDrop = null; // down to the middle of the checkbox (the line's middle is above it)
 			const grip = v.contentDOM.querySelector(".fkm-grip");
 			const line = grip?.closest(".cm-line");
 			const box = line?.querySelector(".task-list-item-checkbox");
@@ -2078,6 +2386,9 @@ function checklistExtension(plugin) {
 				const natural = grip.getBoundingClientRect().left - current;
 				const boxRect = box.getBoundingClientRect();
 				gripShift = Math.round(boxRect.left + boxRect.width / 2 - step - gripWidth / 2 - natural);
+				const gripRect = grip.getBoundingClientRect();
+				const drop = parseFloat(v.dom.style.getPropertyValue("--fkm-grip-drop")) || 0;
+				gripDrop = Math.round((boxRect.top + boxRect.height / 2 - (gripRect.top + gripRect.height / 2 - drop)) * 2) / 2;
 			}
 			for (const block of findBlocks(doc, unit)) {
 				// Only items drawn in the list: a ticked one out of sight (in the ticked section) has
@@ -2107,7 +2418,7 @@ function checklistExtension(plugin) {
 					}
 				});
 			}
-			const found = { gripShift, gripWidth, space };
+			const found = { gripShift, gripWidth, gripDrop, space };
 			for (const [depth, hang] of Object.entries(hangs)) {
 				const start = spacerStarts[depth];
 				found[depth] = { hang, spacer: start === undefined ? null : Math.max(0, Math.round((hang - start) * 100) / 100) };
@@ -2147,6 +2458,17 @@ function checklistExtension(plugin) {
 		return !!block && !block.items.some(item => item.line === n);
 	};
 	plugin.onFurtherLine = onFurtherLine;
+	const settledFirst = Prec.highest(EditorView.domEventHandlers({
+		keydown: (event, view) => {
+			endGlides(view);
+			return false;
+		},
+		mousedown: (event, view) => {
+			if (!event.target.closest?.("input, .fkm-delete, .fkm-grip")) endGlides(view); // (those are clicked where they're seen)
+			return false;
+		},
+	}));
+
 	const tabKey = Prec.highest(keymap.of([{ key: "Tab", run: indentItem }, { key: "Shift-Tab", run: onFurtherLine }]));
 
 	// Undo, redo, pin and colour buttons in the note's top bar (also in pop-up editors).
@@ -2366,7 +2688,7 @@ function checklistExtension(plugin) {
 		};
 	}));
 
-	return [wholeLineBreaks, decorations, currentItem, notePlaceholder, linkTitles, cursorAfterHistory, keepPropertiesClosed, keepCursorOut, keepPropertiesFirst, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, keepTickedInput, tickAlong, newItemHere, keepItemLines, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
+	return [settledFirst, wholeLineBreaks, decorations, currentItem, notePlaceholder, linkTitles, cursorAfterHistory, keepPropertiesClosed, keepCursorOut, keepPropertiesFirst, keepTicked, keepPrefixWhole, keepLineBreaks, selectAllInItem, tapToItem, keepKeys, keepPaste, keepTickedCut, keepTickedInput, tickAlong, newItemHere, keepItemLines, hangMeasure, tabKey, headerButtons, swipeIndent, recordSelections];
 }
 
 // ----- settings tab -------------------------------------------------------------------------
@@ -2585,6 +2907,23 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			if (workspace.openLinkText === openInPopup) workspace.openLinkText = openLinkText;
 		});
 
+		// Obsidian 1.16's native interface on iPhones puts its button for the right sidebar at the
+		// top right even where there's no title bar: on a board, right over Keep's search bar.
+		const native = this.app.nativeChrome;
+		if (typeof native?.getViewActions === "function" && typeof native.getHeaderView === "function") {
+			const getViewActions = native.getViewActions;
+			const viewActions = function (openSidebar) {
+				const group = getViewActions.apply(this, arguments);
+				const bar = openSidebar ? null : native.getHeaderView()?.headerEl;
+				return group && bar?.closest(".fkm-has-board-bar") ? { ...group, hidden: true } : group;
+			};
+			native.getViewActions = viewActions;
+			this.register(() => {
+				if (native.getViewActions === viewActions) delete native.getViewActions; // (its class has it)
+				native.requestPost?.();
+			});
+		}
+
 		// Keep's side menu, and its entries in the note's "⋮" menu.
 		this.registerView(LABELS_VIEW, leaf => new LabelsView(leaf, this));
 		this.registerEvent(this.app.workspace.on("file-menu", (menu, file, source) => {
@@ -2599,6 +2938,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			const has = this.hasCheckboxes(file);
 			menu.addItem(item => item.setTitle(has ? "Hide checkboxes" : "Show checkboxes").setIcon("square-check-big").setSection("action")
 				.onClick(() => void this.setCheckboxes(file, !has)));
+			this.addDeleteTicked(menu, file, "action");
 			menu.addItem(item => item.setTitle(this.selectionLog ? "Stop recording selections" : "Record selections (for a bug report)")
 				.setIcon(this.selectionLog ? "square" : "circle-dot").setSection("action")
 				.onClick(() => void this.toggleSelectionLog()));
@@ -2715,7 +3055,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		});
 		document.querySelectorAll(".fkm-has-footer").forEach(el => el.removeClass("fkm-has-footer"));
 		document.querySelectorAll(".fkm-board-leaf").forEach(el => el.removeClass("fkm-board-leaf", "fkm-has-board-bar"));
-		document.querySelectorAll(".fkm-drop-indicator, .fkm-take-note, .fkm-drag-ghost").forEach(el => el.remove());
+		document.querySelectorAll(".fkm-take-note, .fkm-drag-ghost, .fkm-lines-picture").forEach(el => el.remove());
 		this.boardListeners.forEach(remove => remove());
 		this.boardListeners = [];
 		this.selectionLogOff?.();
@@ -2930,6 +3270,37 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		}));
 		menu.addItem(item => item.setTitle("Make a copy").setIcon("copy").onClick(() => void this.copyNote(file)));
 		menu.addItem(item => item.setTitle("Labels").setIcon("tag").onClick(() => new LabelModal(this, file).open()));
+		this.addDeleteTicked(menu, file);
+	}
+
+	// Keep's "Delete ticked items", if the note has any.
+	addDeleteTicked(menu, file, section = "") {
+		const open = this.editorOf(file)?.editor.cm.state.doc.toString();
+		const any = open !== undefined ? tickedDeletion(open, indentUnit(this.app)).count > 0
+			: (this.app.metadataCache.getFileCache(file)?.listItems ?? []).some(item => item.task !== undefined && item.task !== " ");
+		if (!any) return;
+		menu.addItem(item => {
+			item.setTitle("Delete ticked items").setIcon("list-x").onClick(() => void this.deleteTicked(file));
+			if (section) item.setSection(section);
+		});
+	}
+
+	async deleteTicked(file) {
+		const unit = indentUnit(this.app);
+		let before = "";
+		let count = 0;
+		const after = await this.editNote(file, text => {
+			before = text;
+			const deletion = tickedDeletion(text, unit);
+			count = deletion.count;
+			return ChangeSet.of(deletion.changes, text.length);
+		});
+		if (!count) return;
+		this.undoNotice(`${count} ticked item${count === 1 ? "" : "s"} deleted`, () => this.editNote(file, text => {
+			// Back where they were, with what was changed in the note since.
+			const undo = ChangeSet.of(tickedDeletion(before, unit).changes, before.length).invert(Text.of(before.split("\n")));
+			return undo.map(changeBetween(after, text));
+		}));
 	}
 
 	async copyNote(file) {
@@ -2975,7 +3346,8 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	renderColor(view) {
 		const value = this.settings.colorButton && view.file ? this.frontmatterOf(view.file)[COLOR_PROPERTY] : null;
 		const color = COLORS.some(c => c.id && c.id === value) ? value : null;
-		const targets = [view.containerEl.parentElement, view.containerEl.closest(".modal")].filter(Boolean);
+		// On the note's own view, not its tab: the tab's next view (the board) had the colour too.
+		const targets = [view.containerEl, view.containerEl.closest(".modal")].filter(Boolean);
 		for (const el of targets) {
 			for (const c of COLORS) if (c.id) el.removeClass(`fkm-color-${c.id}`);
 			el.toggleClass("fkm-note-colored", !!color);
@@ -3294,6 +3666,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		if (!file || file.extension !== "md") return;
 		const archive = !this.isArchived(file);
 		const pinned = this.isPinned(file);
+		this.cardsMove();
 		await this.setArchived(file, archive);
 		this.undoNotice(archive ? (pinned ? "Note unpinned and archived" : "Note archived") : "Note unarchived",
 			() => this.setArchived(file, !archive, { pinned }));
@@ -3511,19 +3884,20 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			&& view.getMode() === "source" && view.editor?.cm) ?? null;
 	}
 
-	// `change`: the note's text -> its new text. Returns the new text.
+	// `change`: the note's text -> its new text, or the changes to it (a ChangeSet: the cursor
+	// stays at its place in the text, and what moves is seen moving). Returns the new text.
 	async editNote(file, change) {
 		const view = this.editorOf(file);
-		if (!view) return this.app.vault.process(file, change);
+		const applied = (text, made) => (typeof made === "string" ? made : made.apply(Text.of(text.split("\n"))).toString());
+		if (!view) return this.app.vault.process(file, text => applied(text, change(text)));
 		const cm = view.editor.cm;
 		const old = cm.state.doc.toString();
-		const text = change(old);
+		const made = change(old);
+		const text = applied(old, made);
 		if (text !== old) {
-			let from = 0;
-			while (from < old.length && from < text.length && old[from] === text[from]) from++;
-			let end = 0;
-			while (end < old.length - from && end < text.length - from && old[old.length - 1 - end] === text[text.length - 1 - end]) end++;
-			const changes = ChangeSet.of({ from, to: old.length - end, insert: text.slice(from, text.length - end) }, old.length);
+			const changes = typeof made === "string" ? changeBetween(old, text) : made;
+			let from = old.length;
+			changes.iterChangedRanges(fromA => { from = Math.min(from, fromA); });
 			// A step of its own for Undo, as when Obsidian loaded the change from the file (kept
 			// out of the history, Undo of the edits before it lands in the wrong place).
 			const spec = { changes, annotations: [ownEdit.of(true), isolateHistory.of("full")] };
@@ -3535,9 +3909,11 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 				spec.selection = EditorSelection.create(sel.ranges.map(r => EditorSelection.range(Math.max(r.anchor, start), Math.max(r.head, start))), sel.mainIndex);
 				spec.filter = false;
 			}
-			const restoreScroll = keepScroll(cm);
-			cm.dispatch(spec);
-			restoreScroll();
+			if (typeof made === "string") {
+				const restoreScroll = keepScroll(cm);
+				cm.dispatch(spec);
+				restoreScroll();
+			} else glide(cm, spec);
 		}
 		await view.save();
 		return text;
@@ -3585,6 +3961,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			const order = Number(this.frontmatterOf(f)[ORDER_PROPERTY]);
 			return f !== file && Number.isFinite(order) ? Math.max(max, order) : max;
 		}, 0);
+		this.cardsMove();
 		await this.editProperties(file, fm => {
 			if (pinned) delete fm[PIN_PROPERTY];
 			else fm[PIN_PROPERTY] = true;
@@ -3602,6 +3979,8 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		if (!file || file.extension !== "md") return;
 		const current = this.frontmatterOf(file)[COLOR_PROPERTY] ?? null;
 		const menu = new obsidian.Menu();
+		// Not the phone's own menu (Obsidian 1.16): it shows every icon in black, no colours.
+		menu.setUseNativeMenu?.(false);
 		for (const color of COLORS) {
 			menu.addItem(item => {
 				item.setTitle(color.name)
@@ -3649,10 +4028,39 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		const hidden = tickedLayout(items, this.settings).hidden; // in the ticked section
 		const original = doc.sliceString(doc.line(block.fromLine).from, doc.line(block.toLine).to);
 		const startX = event.clientX;
+		const startY = event.clientY;
 		const hadFocus = view.hasFocus;
+		endGlides(view);
 		let restoreScroll = keepScroll(view); // where the note was when the drag started
-		const indicator = document.body.createDiv({ cls: "fkm-drop-indicator" });
-		grip.closest(".cm-line")?.addClass("fkm-item-dragging");
+		// The item's lines, with its sub-items', lifted: a copy of them follows the pointer, and the
+		// other items make room where it would land, like in Keep.
+		const endLine = unitEnd < items.length ? items[unitEnd].line - 1 : block.toLine;
+		const numberOf = el => view.state.doc.lineAt(view.posAtDOM(el)).number;
+		const drawn = () => [...view.contentDOM.querySelectorAll(":scope > .cm-line")];
+		const lines = drawn().map(el => ({ el, n: numberOf(el), rect: el.getBoundingClientRect() }))
+			.filter(({ n }) => n >= line.number && n <= endLine);
+		const height = lines.reduce((sum, { rect }) => sum + rect.height, 0);
+		const picture = pictureOf(view, lines);
+		picture.addClass("is-lifted");
+		lines.forEach(({ el }) => el.addClass("fkm-item-dragging"));
+		const restAt = new Map(); // line -> the place of its item among the others
+		rest.forEach((item, i) => { for (let k = 0; k <= item.extra.length; k++) restAt.set(item.line + k, i); });
+		const room = new Map(drawn().map(el => [el, { by: 0, move: null }])); // how far a line has moved out of the way
+		const makeRoom = landAt => {
+			for (const el of drawn()) {
+				const n = numberOf(el);
+				const at = restAt.get(n);
+				const by = at === undefined ? 0 : n > endLine && at < landAt ? -height : n < line.number && at >= landAt ? height : 0;
+				const was = room.get(el);
+				if (was?.by === by) continue;
+				// (Only now scrolled into sight: there at once.)
+				const from = was ? new DOMMatrix(getComputedStyle(el).transform).m42 : by;
+				const move = el.animate([{ transform: `translateY(${from}px)` }, { transform: `translateY(${by}px)` }],
+					{ duration: was && !wantsCalm() ? 160 : 0, easing: GLIDE.easing, fill: "forwards" });
+				was?.move?.cancel();
+				room.set(el, { by, move });
+			}
+		};
 		let drop = null;
 
 		const itemAtLine = n => {
@@ -3674,7 +4082,8 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			if (fromScroll) scrolled = true;
 			else autoScroll.update(e.clientY);
 			const state = view.state;
-			const pos = view.posAtCoords({ x: e.clientX, y: e.clientY }, false);
+			// By the lines' own places, not where they've moved to, making room.
+			const pos = view.lineBlockAtHeight(e.clientY - view.documentTop).from;
 			const n = Math.max(block.fromLine, Math.min(block.toLine, state.doc.lineAt(pos).number));
 			const over = itemAtLine(n);
 			let below = over + 1;
@@ -3699,23 +4108,8 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			let landAt = restInsert;
 			if (!inPlace || restInsert !== index) while (landAt < rest.length && rest[landAt].depth > depth) landAt++;
 			drop = { landAt, depth };
-			// Midway between the items: an item's line starts with the space above its text.
-			const spaceAbove = lineNo => {
-				const at = view.domAtPos(state.doc.line(lineNo).from).node;
-				const el = (at.nodeType === 3 ? at.parentElement : at)?.closest?.(".cm-line");
-				return el ? parseFloat(getComputedStyle(el).paddingTop) || 0 : 0;
-			};
-			const before = lineNo => view.documentTop + view.lineBlockAt(state.doc.line(lineNo).from).top + spaceAbove(lineNo) / 2;
-			const atEnd = () => view.documentTop + view.lineBlockAt(state.doc.line(block.toLine).from).bottom + spaceAbove(items[0].line) / 2;
-			let lineY = after ? (over + 1 < items.length ? before(items[over + 1].line) : atEnd()) : before(items[over].line);
-			if (landAt !== restInsert) lineY = landAt < rest.length ? before(rest[landAt].line) : atEnd();
-			lineY -= 1; // the line is 2 px high
-			const content = view.contentDOM.getBoundingClientRect();
-			const indentPx = (depth - base) * INDENT_STEP;
-			indicator.style.top = `${lineY}px`;
-			indicator.style.left = `${content.left + indentPx}px`;
-			indicator.style.width = `${Math.max(40, content.width - indentPx)}px`;
-			indicator.addClass("is-visible");
+			picture.style.transform = `translate(${(depth - items[index].depth) * INDENT_STEP}px, ${e.clientY - startY}px)`;
+			makeRoom(landAt);
 		};
 
 		const finish = e => {
@@ -3725,8 +4119,19 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			window.removeEventListener("pointermove", onMove);
 			window.removeEventListener("pointerup", finish);
 			window.removeEventListener("pointercancel", finish);
-			indicator.remove();
+			// Where it was let go: it glides from there to its place.
+			const held = new Map(lines.map(({ n }, i) => [n, picture.children[i].getBoundingClientRect()]));
+			picture.remove();
 			view.dom.querySelectorAll(".fkm-item-dragging").forEach(el => el.removeClass("fkm-item-dragging"));
+			// Every line at its own place again; let go without a change, it's seen going back there.
+			const settleLines = back => {
+				const seen = [...room.keys()].filter(el => el.isConnected).map(el => [el, el.getBoundingClientRect()]);
+				room.forEach(({ move }) => move?.cancel());
+				if (!back || wantsCalm()) return;
+				for (const { el, n } of lines) seen.push([el, held.get(n)]);
+				const last = new Map(seen); // (the dragged lines: from where they were let go)
+				for (const [el, rect] of last) if (el.isConnected) glideFrom(el, rect);
+			};
 			// Phones: keep the keyboard closed and the note where it was.
 			const settle = () => {
 				if (!hadFocus && view.hasFocus) view.contentDOM.blur();
@@ -3734,11 +4139,10 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			};
 			settle();
 			[50, 150, 400].forEach(ms => setTimeout(settle, ms));
-			if (e.type !== "pointerup" || !drop) return;
 			const now = view.state.doc;
-			if (block.toLine > now.lines) return;
-			if (now.sliceString(now.line(block.fromLine).from, now.line(block.toLine).to) !== original) return;
-			this.placeItem(view, block, index, drop.landAt, drop.depth);
+			const same = block.toLine <= now.lines && now.sliceString(now.line(block.fromLine).from, now.line(block.toLine).to) === original;
+			const placed = e.type === "pointerup" && drop && same && this.placeItem(view, block, index, drop.landAt, drop.depth, held);
+			settleLines(!placed && same);
 		};
 
 		grip.setPointerCapture(event.pointerId);
@@ -3749,7 +4153,8 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	}
 
 	// Put item `index` (with its sub-items) at `landAt` among the other items, at `depth`.
-	placeItem(view, block, index, landAt, depth) {
+	// `from`: where its lines were let go (see writeItems).
+	placeItem(view, block, index, landAt, depth, from = null) {
 		const unit = indentUnit(this.app);
 		const items = block.items;
 		const unitEnd = descendantsEnd(items, index);
@@ -3764,7 +4169,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			item.depth = i === 0 ? depth : Math.min(Math.max(item.depth + shiftBy, depth + 1), cap);
 		});
 		const others = rest.map(item => ({ ...item }));
-		writeItems(view, block, [...others.slice(0, landAt), ...moved, ...others.slice(landAt)], unit);
+		return writeItems(view, block, [...others.slice(0, landAt), ...moved, ...others.slice(landAt)], unit, from);
 	}
 
 	// Indent (+1) or outdent (-1) the item on a line in place, like dragging its grip
@@ -4271,6 +4676,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			},
 			end: () => {
 				autoScroll.stop();
+				this.cardLetGo = { path: card.getAttribute("data-path"), rect: ghost.getBoundingClientRect(), at: Date.now() };
 				ghost.remove();
 				document.body.removeClass("fkm-card-drag-active");
 				card.removeClass("fkm-dragging");
@@ -4443,9 +4849,15 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			new obsidian.Notice("Couldn't place the note there.");
 			return;
 		}
+		this.cardsMove();
 		await this.editProperties(from, fm => {
 			fm[ORDER_PROPERTY] = value;
 		});
+	}
+
+	// A change is about to move cards: for a moment the boards show them gliding there.
+	cardsMove() {
+		this.cardsMoveUntil = Date.now() + 1500;
 	}
 
 	// ----- importing from Google Keep ---------------------------------------------------------
@@ -4978,6 +5390,7 @@ class NoteModal extends obsidian.Modal {
 		if (obsidian.Platform.isPhone) {
 			this.backArrow();
 			this.swipeDownHidesKeyboard();
+			this.cursorAboveKeyboard();
 		} else if (this.boardLeaf) this.fitToBoard();
 		if (this.leaf?.view?.file) {
 			content.appendChild(this.leaf.containerEl);
@@ -5088,6 +5501,22 @@ class NoteModal extends obsidian.Modal {
 			close.empty();
 			obsidian.setIcon(close, "arrow-left");
 		}
+	}
+
+	// Phones: when the keyboard has come up, the note's text ends above it (styles.css); the
+	// cursor, if it's now below, comes into sight.
+	cursorAboveKeyboard() {
+		const cm = this.leaf?.view?.editor?.cm;
+		if (!cm) return;
+		let height = 0;
+		this.resizeObserver = new ResizeObserver(() => {
+			const now = cm.scrollDOM.clientHeight;
+			if (now && now < height - 60 && cm.hasFocus) {
+				cm.dispatch({ effects: EditorView.scrollIntoView(cm.state.selection.main.head, { y: "nearest", yMargin: 24 }) });
+			}
+			height = now;
+		});
+		this.resizeObserver.observe(cm.scrollDOM);
 	}
 
 	// Phones: swiping down over the note puts the keyboard away, like in Keep.
@@ -5365,6 +5794,7 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 		this.leafContentEl?.addClass("fkm-board-leaf");
 		// Keep's top bar takes the place of Obsidian's title bar (styles.css).
 		this.leafContentEl?.toggleClass("fkm-has-board-bar", !!this.topEl.childElementCount);
+		this.plugin.app.nativeChrome?.requestPost?.();
 		const plugin = this.plugin;
 		const archive = this.isArchive();
 		this.boardEl.toggleClass("fkm-archive", archive);
@@ -5420,6 +5850,7 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 		}
 		this.boardEl.style.setProperty("--fkm-card-width", `${cardWidth}px`);
 		this.boardEl.style.setProperty("--fkm-card-gap", `${gap}px`);
+		const were = this.cardPlaces();
 		// Measure all cards at once (one layout pass), then place them.
 		const all = this.sections.flatMap(section => section.files.map(file => this.cards.get(file)));
 		this.measureEl.replaceChildren(...all);
@@ -5449,7 +5880,33 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 		}
 		this.measureEl.empty();
 		this.sectionsEl.replaceChildren(...sections);
+		if (were) this.glideCards(were);
 		this.plugin.preloadSoon();
+	}
+
+	// Where the cards on screen are, if what's coming moves them (null: nothing glides).
+	cardPlaces() {
+		const { plugin } = this;
+		const letGo = plugin.cardLetGo;
+		if (Date.now() > (plugin.cardsMoveUntil ?? 0) || wantsCalm() || typeof this.boardEl.animate !== "function") return null;
+		plugin.cardLetGo = null;
+		const view = this.boardEl.getBoundingClientRect();
+		const places = new Map();
+		for (const card of this.sectionsEl.querySelectorAll(".fkm-card[data-path]")) {
+			const rect = card.getBoundingClientRect();
+			if (rect.bottom > view.top && rect.top < view.bottom) places.set(card.dataset.path, rect);
+		}
+		if (letGo && places.size && Date.now() - letGo.at < 1500) places.set(letGo.path, letGo.rect); // (just now)
+		return places;
+	}
+
+	glideCards(places) {
+		const view = this.boardEl.getBoundingClientRect();
+		for (const card of this.sectionsEl.querySelectorAll(".fkm-card[data-path]")) {
+			const rect = card.getBoundingClientRect();
+			const was = places.get(card.dataset.path);
+			if (was && rect.bottom > view.top && rect.top < view.bottom) glideFrom(card, was, rect);
+		}
 	}
 
 	// The notes of the cards on screen (and a little below), top to bottom.

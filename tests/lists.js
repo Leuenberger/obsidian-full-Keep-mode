@@ -13,7 +13,7 @@ function loadBuild(source) {
 	});
 	const stub = () => new Proxy({}, { get: (_, key) => (key === "BasesView" ? class {} : anything()) });
 	const module = { exports: {} };
-	return new Function("module", "exports", "require", `${source}\nreturn { findBlocks, tickedLayout, cardPreview, renderItem };`)(module, module.exports, stub);
+	return new Function("module", "exports", "require", `${source}\nreturn { findBlocks, tickedLayout, cardPreview, renderItem, tickedDeletion: typeof tickedDeletion === "function" ? tickedDeletion : null };`)(module, module.exports, stub);
 }
 
 const UNIT = { useTab: true, tabSize: 4, text: "\t" };
@@ -63,7 +63,73 @@ function problem(build, text, settings = DEFAULTS) {
 		const after = block.items.map(item => build.renderItem({ ...item, origDepth: item.depth }, UNIT)).join("\n").split("\n").map(same).join("\n");
 		if (before !== after) return `writing the list at line ${block.fromLine} anew changes it`;
 	}
-	return null;
+	return build.tickedDeletion ? deletionProblem(build, text) : null;
+}
+
+// What's wrong with "Delete ticked items" on a note: only ticked items may go (with their own
+// lines), and what an item was under it stays under, as far as that's still there.
+function deletionProblem(build, text) {
+	const { changes, count } = build.tickedDeletion(text, UNIT);
+	let after = "";
+	let at = 0;
+	for (const { from, to, insert } of changes) {
+		if (from < at || to < from || to > text.length) return `deleting the ticked items: changes out of order (${JSON.stringify(changes)})`;
+		after += text.slice(at, from) + insert;
+		at = to;
+	}
+	after += text.slice(at);
+	// Lines in code blocks are code, whatever they look like.
+	const coded = lines => {
+		const code = new Set();
+		let open = false;
+		lines.forEach((line, i) => {
+			if (/^\s*```/.test(line)) open = !open;
+			else if (open) code.add(i + 1);
+		});
+		return code;
+	};
+	const read = source => {
+		const lines = source.split("\n");
+		const code = coded(lines);
+		const doc = { lines: lines.length, line: n => ({ text: lines[n - 1] }) };
+		return { lines, blocks: build.findBlocks(doc, UNIT).map(block => ({ ...block, items: block.items.filter(item => !code.has(item.line)) })), code };
+	};
+	const old = read(text);
+	const now = read(after);
+	const ticked = old.blocks.flatMap(block => block.items).filter(item => item.checked).length;
+	if (count !== ticked) return `deleting the ticked items: ${count} of ${ticked}`;
+	if (now.blocks.some(block => block.items.some(item => item.checked))) return `deleting the ticked items leaves one: ${JSON.stringify(after)}`;
+	// Every other line is still there, in its order.
+	const gone = new Set();
+	for (const block of old.blocks) {
+		block.items.forEach((item, i) => {
+			if (!item.checked) return;
+			const end = i + 1 < block.items.length ? block.items[i + 1].line - 1 : block.toLine;
+			for (let n = item.line; n <= end; n++) gone.add(n);
+		});
+	}
+	const words = lines => lines.map(line => line.trim()).filter(Boolean).join("\n");
+	const stays = words(old.lines.filter((_, i) => !gone.has(i + 1)).map(line => line.replace(/^([ \t]*[-*+] \[ \])(?:\s|$)/, "$1 ")));
+	const there = words(now.lines.map(line => line.replace(/^([ \t]*[-*+] \[ \])(?:\s|$)/, "$1 ")));
+	if (stays !== there) return `deleting the ticked items changes other lines: ${JSON.stringify(after)}`;
+	// What each item left is under (by its place among the items left).
+	const parents = (blocks, left) => {
+		const out = [];
+		let index = 0;
+		for (const block of blocks) {
+			const above = [];
+			for (const item of block.items) {
+				while (above.length && above[above.length - 1].depth >= item.depth) above.pop();
+				const here = left(item) ? index++ : null;
+				if (here !== null) out.push([...above].reverse().find(a => a.index !== null)?.index ?? -1);
+				above.push({ depth: item.depth, index: here });
+			}
+		}
+		return out.join();
+	};
+	const was = parents(old.blocks, item => !item.checked);
+	const is = parents(now.blocks, () => true);
+	return was === is ? null : `deleting the ticked items moves others under another item (${was} / ${is}): ${JSON.stringify(after)}`;
 }
 
 // Notes that went wrong before, or could.
@@ -77,6 +143,10 @@ const TRICKY = [
 	"- [ ]\n- [ ] \n- [x]\n\t- [ ]\n",
 	"* [ ] star\n+ [X] plus\n- [-] dropped\n\t\t- [ ] deep\n",
 	"Just text\n\n# Heading\n- plain\n1. one\n",
+	"- [x] Gone\n\t- [ ] stays\n\t\t- [x] gone\n\t\t\t- [ ] deep\n\t\t\t\tits line\n- [ ] Last\n", // "Delete ticked items"
+	"Text\n- [x] only\n---\n",
+	"* [ ] star\n+ [X] plus\n- [-] dropped\n\t\t- [ ] deep\n",
+	"- [x] A\n\n```\n- [x] code\n```\n- [x] B",
 	"",
 ];
 

@@ -239,6 +239,62 @@ def edges():
         size(390, 844)
 
 
+def keyboard():
+    """The keyboard, as the phone's app tells of it: its height at once, a class while it moves."""
+    print("The keyboard")
+    reset()
+    js(PRE + """document.body.style.setProperty('--safe-area-inset-bottom', '34px'); await wait(500); return 1;""")
+    js(CM + """cm.dispatch({ changes: { from: cm.state.doc.length, insert: Array.from({ length: 30 }, (_, i) => '- [ ] More ' + i).join('\\n') } }); await wait(400);
+        cm.scrollDOM.scrollTop = 0; await wait(200); cm.focus(); cm.dispatch({ selection: { anchor: cm.state.doc.toString().indexOf('More 12') + 7 } }); await wait(200); return 1;""")
+    seen = PRE + """const m = [...document.querySelectorAll('.fkm-note-modal')].find(m => m.isShown()); const of = s => m.querySelector(s).getBoundingClientRect();
+        const see = () => { const b = of('.fkm-bottom-bar'), first = of('.fkm-bottom-button'); return { bar: Math.round(b.top), buttons: Math.round(first.bottom), text: Math.round(of('.cm-scroller').bottom), note: Math.round(m.getBoundingClientRect().bottom) }; };
+        const keyboard = async (height, during) => { document.body.addClass('keyboard-animating'); document.documentElement.style.setProperty('--keyboard-height', height + 'px');
+            const path = []; const t0 = performance.now(); while (performance.now() - t0 < 420) { await new Promise(r => requestAnimationFrame(r)); path.push(see().bar); }
+            document.body.removeClass('keyboard-animating'); await wait(250); return path; };
+        """
+    got = js(seen + """const out = { closed: see() }; out.up = await keyboard(336); out.open = see();
+        const cur = m.querySelector('.fkm-current').getBoundingClientRect(); out.cursor = [Math.round(cur.top), Math.round(cur.bottom)]; out.down = await keyboard(0); out.again = see();
+        document.body.style.removeProperty('--safe-area-inset-bottom'); document.documentElement.style.removeProperty('--keyboard-height'); return out;""")
+    closed, opened = got["closed"], got["open"]
+    lt.check("the bottom bar's buttons stand above the phone's own bar, the note's colour reaches the edge", closed["note"] == 844 and closed["buttons"] <= 844 - 34, closed)
+    lt.check("with the keyboard: the bar right above it, the text ends at the bar, the note's colour goes on behind the keyboard",
+             opened["note"] == 844 and opened["text"] == opened["bar"] and 0 <= 844 - 336 - opened["buttons"] <= 10, opened)
+    lt.check("…and the cursor is in sight", 100 < got["cursor"][0] and got["cursor"][1] <= opened["bar"], got["cursor"])
+    steps = lambda path: len({p for p in path if min(path) < p < max(path)})
+    lt.check("the bar moves with the keyboard, up and down, without a jump", steps(got["up"]) >= 3 and steps(got["down"]) >= 3 and got["again"] == closed, got)
+
+
+def native_buttons():
+    """Obsidian 1.16's native interface: it hides the page's own title-bar buttons. The rules are
+    those of its styles, so that an older Obsidian can be tested with them too."""
+    print("Obsidian 1.16's native interface")
+    had = js("return document.body.hasClass('has-native-chrome');")
+    js("""const css = document.head.createEl('style', { attr: { id: 'fkm-test-native' } });
+        css.textContent = `body.has-native-chrome.is-phone .view-header .view-actions { visibility: hidden }
+            body.has-native-chrome.is-phone:not(.is-android) .view-header .view-actions { min-width: var(--native-header-actions-width) }
+            body.has-native-chrome.is-phone.is-android { --view-header-height: 64px }
+            body.has-native-chrome.is-phone.is-android .view-header .view-actions { position: absolute; inset-inline-end: 4px }`;
+        document.head.prepend(css); document.body.addClass('has-native-chrome'); return 1;""")
+    for android in (False, True):
+        js(f"document.body.toggleClass('is-android', {json.dumps(android)}); return 1;")
+        got = js("""const m = [...document.querySelectorAll('.fkm-note-modal')].find(m => m.isShown()); const back = m.querySelector('.fkm-back-button').getBoundingClientRect();
+            return [...m.querySelectorAll('.fkm-pin-button, .fkm-reminder-button, .fkm-archive-button')].map(b => { const r = b.getBoundingClientRect(); const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                return [getComputedStyle(b).visibility, b.contains(document.elementFromPoint(x, y)), Math.abs(y - back.top - back.height / 2) < 6]; });""")
+        lt.check(f"{'Android' if android else 'iPhone'}: pin, reminder and archive are there in the pop-up, and can be tapped",
+                 got == [["visible", True, True]] * 3, got)
+    js("document.body.removeClass('is-android'); return 1;")
+    if js("return typeof app.nativeChrome?.getViewActions === 'function';"):  # (1.16)
+        got = js(PRE + f"""const native = app.nativeChrome; const p = app.plugins.plugins['full-keep-mode'];
+            const board = [...p.boards].find(b => b.boardEl.isShown())?.leafOf(); app.workspace.setActiveLeaf(board); await wait(300);
+            const out = {{ board: native.getViewActions(null)?.hidden, sidebar: !!native.getViewActions('left')?.hidden }};
+            const leaf = app.workspace.getLeaf('tab'); await leaf.openFile(app.vault.getFileByPath({json.dumps(PATH)})); await wait(800);
+            out.note = !!native.getViewActions(null)?.hidden; out.undo = getComputedStyle(leaf.view.containerEl.querySelector('.fkm-undo-button')).display;
+            leaf.detach(); app.workspace.setActiveLeaf(board); await wait(300); return out;""")
+        lt.check("no button of Obsidian's over the board's search bar; in a note's tab they're all there, without undo and redo",
+                 got == {"board": True, "sidebar": False, "note": False, "undo": "none"}, got)
+    js(f"document.getElementById('fkm-test-native').remove(); document.body.toggleClass('has-native-chrome', {json.dumps(had)}); return 1;")
+
+
 def main():
     phone_layout(True)
     try:
@@ -276,12 +332,13 @@ def main():
                 while ((n = w.nextNode())) { if (n.parentElement.closest('.fkm-prefix')) continue; const i = n.textContent.search(/\\S/); if (i < 0) continue; const r = document.createRange(); r.setStart(n, i); r.setEnd(n, i + 1); return r.getBoundingClientRect(); } };
             const r1 = n => Math.round(n);
             return [...cm.contentDOM.querySelectorAll('.cm-line.fkm-task, .cm-line.fkm-extra')].map(l => {
-                const b = l.querySelector('input')?.getBoundingClientRect(); const g = l.querySelector('.fkm-grip svg')?.getBoundingClientRect(); const x = textX(l);
-                return { box: b ? r1(b.left - T) : null, size: b ? r1(b.width) : null, grip: g ? r1(g.left + g.width / 2 - T) : null, text: r1(x.left - T), top: x.top }; });""")
+                const b = l.querySelector('input')?.getBoundingClientRect(); const g = l.querySelector('.fkm-grip')?.getBoundingClientRect(); const x = textX(l);
+                return { box: b ? r1(b.left - T) : null, size: b ? r1(b.width) : null, grip: g ? r1(g.left + g.width / 2 - T) : null, level: g ? g.top + g.height / 2 - b.top - b.height / 2 : 0, text: r1(x.left - T), top: x.top }; });""")
         lt.check("checkbox 18 px at 35, text at 76, grip at 14, like Keep's iPhone app",
                  (m[0]["box"], m[0]["size"], m[0]["text"], m[0]["grip"]) == (35, 18, 76, 14), m[0])
         lt.check("a sub-item 30 px further in, its grip below the parent's checkbox",
                  (m[1]["box"], m[1]["text"], m[1]["grip"]) == (65, 106, 44), m[1])
+        lt.check("the handles are level with the checkboxes (within half a pixel)", all(abs(line["level"]) <= 0.51 for line in m), m)
         lt.check("a sub-item's second line starts under its text", m[2]["text"] == m[1]["text"], m[2])
         lt.check("items 35 px apart", round(m[4]["top"] - m[3]["top"]) == 35, (m[3]["top"], m[4]["top"]))
 
@@ -382,12 +439,14 @@ def main():
         reset()
         def bars(before):
             return js(CM + before + """ await wait(500); const m = document.querySelector('.fkm-note-modal');
-                return { top: Math.round(m.getBoundingClientRect().top), bar: Math.round(m.querySelector('.fkm-bottom-bar').getBoundingClientRect().bottom), screen: innerHeight };""")
+                const bar = m.querySelector('.fkm-bottom-bar'); // (its lowest part, clear of the phone's own bar, is behind the keyboard)
+                const edge = parseFloat(getComputedStyle(document.body).getPropertyValue('--safe-area-inset-bottom')) || 0;
+                return { top: Math.round(m.getBoundingClientRect().top), bar: Math.round(bar.getBoundingClientRect().bottom - edge), screen: innerHeight, edge };""")
         up = bars("cm.focus(); document.documentElement.style.setProperty('--keyboard-height', '300px');")
         lt.check("with the keyboard open, the bottom bar sits right above it", up["bar"] == up["screen"] - 300, up)
         lt.check("…and the note's top bar stays at the top", up["top"] == 0, up)
         down = bars("document.documentElement.style.removeProperty('--keyboard-height'); cm.contentDOM.blur();")
-        lt.check("…and back at the bottom once the keyboard is put away", down["bar"] == down["screen"] and down["top"] == 0, down)
+        lt.check("…and back at the bottom once the keyboard is put away", down["bar"] == down["screen"] - down["edge"] and down["top"] == 0, down)
 
         # Card titles on the board, as in Keep's iPhone app: 10.7 pt from the card's left edge.
         card = js(PRE + """const c = [...document.querySelectorAll('.fkm-board .fkm-card')].find(c => c.querySelector('.fkm-card-title'));
@@ -519,6 +578,8 @@ def main():
             return { broke, text: cm.state.doc.toString() };""")
         lt.check("moving an item right after tapping into it doesn't break the editor", moved == {"broke": None, "text": "- [ ] 1\n\t- [ ] \n\t- [x] "}, moved)
 
+        keyboard()
+        native_buttons()
         edges()
     finally:
         js(PRE + f"""document.querySelectorAll('.modal-container').forEach(m => m.remove()); document.documentElement.style.removeProperty('--keyboard-height');

@@ -61,11 +61,12 @@ whenever you want it.
 - **Ticked items move down** below a "*N* ticked items" divider, with their
   sub-items. Untick one and it goes back exactly where it was, like in Keep:
   the note keeps every item in its place, ticked or not. Ticked items can be
-  edited there and deleted with their ×.
+  edited there and deleted with their ×, or all at once with "Delete ticked
+  items" in the note's ⋮ menu (with Undo).
 - **Ghost parents.** A ticked sub-item of an unfinished item shows in the
   ticked section under a faded copy of its parent, like in Keep.
 - **Drag and drop.** Drag an item's grip up or down to move it (with its
-  sub-items), sideways to indent or outdent it. On a phone you can also swipe
+  sub-items; the other items make room), sideways to indent or outdent it. On a phone you can also swipe
   an item sideways, anywhere on it.
 - **Two levels, like Keep** (three or unlimited in the settings). Tab indents;
   Enter at the end of an item with sub-items starts a new sub-item.

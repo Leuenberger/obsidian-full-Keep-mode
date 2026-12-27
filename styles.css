@@ -364,9 +364,10 @@ body.fkm-keep.is-phone .markdown-source-view.mod-cm6 .fkm-checkbox .task-list-it
 	margin-inline-end: 18px;
 }
 
-body.is-phone .fkm-grip svg {
-	width: 28px;
-	height: 28px;
+body.is-phone .fkm-grip {
+	--fkm-dot-x: 7px;
+	--fkm-dot-y: 8px;
+	--fkm-dot: 2.2px;
 }
 
 /* The note's margins. Top and bottom: Keep's 15 px. Sides: on iPhones (flat screens) Keep's,
@@ -390,6 +391,18 @@ body.fkm-keep.is-phone .fkm-note-modal .fkm-checkbox {
 	margin-inline-start: 24px; /* the item's lines follow: they line up with its text */
 }
 
+/* The editor's own invisible helpers next to the checkbox: where they stood in the line until
+   Obsidian 1.16 (elsewhere, the items are 1 px closer together than Keep's). */
+body.fkm-keep .markdown-source-view.mod-cm6 .cm-line.fkm-item .cm-widgetBuffer {
+	vertical-align: text-top;
+}
+
+/* A heading as an item's text ("- [ ] # Title") starts where the other items' texts do: the
+   space after the checkbox isn't as large as a heading's. */
+.cm-line.fkm-item .cm-header .fkm-gap {
+	font-size: var(--font-text-size);
+}
+
 /* Keep has no indentation lines; here they'd run through the sub-items' grips. */
 body.fkm-keep .cm-line.fkm-task .cm-indent::before,
 body.fkm-keep .cm-line.fkm-extra .cm-indent::before {
@@ -398,15 +411,19 @@ body.fkm-keep .cm-line.fkm-extra .cm-indent::before {
 
 /* ----- Drag grip: one indent step left of the checkbox, taking no space -----
    So a sub-item's grip is right below its parent's checkbox, like Keep's. The plugin
-   measures --fkm-grip-shift and --fkm-grip-width (the step). */
+   measures --fkm-grip-shift, --fkm-grip-width (the step) and --fkm-grip-drop (down to the
+   middle of the checkbox). */
 .fkm-grip {
+	--fkm-dot-x: 5px;
+	--fkm-dot-y: 6px;
+	--fkm-dot: 1.6px;
 	position: absolute;
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
 	width: var(--fkm-grip-width, 24px);
-	height: 1.2em; /* the item's first line */
-	transform: translateX(var(--fkm-grip-shift, -22px));
+	height: 1lh; /* the item's first line */
+	transform: translate(var(--fkm-grip-shift, -22px), var(--fkm-grip-drop, 0px));
 	color: var(--text-faint);
 	cursor: grab;
 	opacity: 0;
@@ -415,18 +432,24 @@ body.fkm-keep .cm-line.fkm-extra .cm-indent::before {
 	-webkit-user-select: none;
 }
 
-.fkm-grip svg {
-	width: 20px;
-	height: 20px;
+/* Its six dots: a background, not an icon - an icon's own elements in every line made long
+   notes slow to scroll. */
+.fkm-grip::before {
+	content: "";
+	width: calc(2 * var(--fkm-dot-x));
+	height: calc(3 * var(--fkm-dot-y));
+	background: radial-gradient(circle, currentColor var(--fkm-dot), transparent calc(var(--fkm-dot) + 0.5px)) 0 0 / var(--fkm-dot-x) var(--fkm-dot-y);
 }
 
-.is-mobile .fkm-grip svg {
-	width: 22px;
-	height: 22px;
-}
-
-.cm-line:hover .fkm-grip,
 .is-mobile .fkm-grip {
+	--fkm-dot-x: 5.5px;
+	--fkm-dot-y: 6.5px;
+	--fkm-dot: 1.8px;
+	opacity: 1; /* always there: a faint colour, not a see-through layer for each line */
+	color: color-mix(in srgb, var(--text-faint) 60%, transparent);
+}
+
+body:not(.is-mobile) .cm-line:hover .fkm-grip {
 	opacity: 0.6;
 }
 
@@ -439,22 +462,39 @@ body.fkm-keep .cm-line.fkm-extra .cm-indent::before {
 	color: rgba(255, 255, 255, 0.35);
 }
 
+.theme-dark.is-mobile .fkm-grip {
+	color: rgba(255, 255, 255, 0.21);
+}
+
+/* An item being dragged: a copy of it follows the pointer, the others make room for it. */
 .cm-line.fkm-item-dragging {
-	opacity: 0.4;
+	opacity: 0;
 }
 
-/* Where a dragged item will land. */
-.fkm-drop-indicator {
-	position: fixed;
-	height: 2px;
-	background: var(--interactive-accent);
+.fkm-lines-picture {
+	position: absolute;
+	top: 0;
+	left: 0;
+	z-index: 2;
 	pointer-events: none;
-	z-index: var(--layer-dragged-item, 1000);
-	display: none;
+	white-space: break-spaces;
+	overflow-wrap: anywhere;
 }
 
-.fkm-drop-indicator.is-visible {
-	display: block;
+.fkm-lines-picture.is-lifted {
+	border-radius: 8px;
+	background: var(--background-primary);
+	box-shadow: 0 2px 12px rgba(0, 0, 0, 0.25);
+}
+
+body:not(.is-mobile) .fkm-lines-picture.is-lifted .fkm-grip {
+	opacity: 0.6;
+}
+
+/* An item just ticked, on its way out of the list. */
+.fkm-lines-picture .cm-line.fkm-ticked-now {
+	text-decoration: line-through;
+	color: var(--text-muted);
 }
 
 /* ----- Multi-line items: every line starts under the item's text -----
@@ -508,7 +548,8 @@ body.fkm-keep .cm-line.fkm-extra .cm-hmd-indented-code {
 /* Space around the divider as padding: Obsidian sets every margin in the editor to 0. */
 /* The ticked items are built and measured like the items above (see .cm-line.fkm-task):
    checkboxes in line with theirs, the text struck through. */
-.fkm-ticked-section {
+.fkm-ticked-section,
+.fkm-rows-picture {
 	--list-indent: 1.5em;
 	--checkbox-size: 0.95em;
 	--fkm-item-space: 0.45em;
@@ -518,11 +559,16 @@ body.fkm-keep .cm-line.fkm-extra .cm-hmd-indented-code {
 	-webkit-user-select: none;
 }
 
-.is-phone .fkm-ticked-section {
+.is-phone .fkm-ticked-section,
+.is-phone .fkm-rows-picture {
 	--list-indent: 30px;
 	--checkbox-size: 18px;
 	--fkm-item-space: 12px;
 	line-height: 1.15;
+}
+
+.fkm-rows-picture {
+	padding: 0;
 }
 
 .fkm-ticked-label {
@@ -611,6 +657,8 @@ body.fkm-keep.is-mobile .fkm-new-note-modal .workspace-leaf-content {
 	overflow-x: auto;
 	box-shadow: none;
 	background: none;
+	-webkit-backdrop-filter: none;
+	backdrop-filter: none;
 }
 
 /* ===== Keep-style note: no properties above, labels and edit date below ===== */
@@ -847,7 +895,7 @@ body.fkm-keep.is-phone .modal .fkm-back-button {
 .theme-dark .fkm-color-gray { --fkm-note-bg: #3c3f43; }
 
 /* Everything inside takes the colour as its background. */
-.fkm-note-colored > .workspace-leaf-content,
+.workspace-leaf-content.fkm-note-colored,
 .modal.fkm-note-colored .workspace-leaf-content {
 	--background-primary: var(--fkm-note-bg);
 	background-color: var(--fkm-note-bg);
@@ -1160,9 +1208,11 @@ body.is-phone:not(.fkm-ios) .fkm-board {
 .is-phone .modal.fkm-note-modal {
 	width: 100vw;
 	max-width: 100vw;
-	/* With the keyboard open it ends above it, so the bottom bar rises with it, like Keep's. */
-	height: calc(100% - var(--keyboard-height, 0px));
-	max-height: calc(100% - var(--keyboard-height, 0px));
+	/* Also behind the keyboard: its corners are round, and the note's colour shows there. */
+	height: 100%;
+	max-height: 100%;
+	/* How far the keyboard comes up over the bar (whose lowest part is the phone's own edge). */
+	--fkm-lift: max(0px, calc(var(--keyboard-height, 0px) - var(--safe-area-inset-bottom, 0px)));
 	align-self: flex-start;
 	border-radius: 0;
 	/* Clear of the status bar, and (turned sideways) of a notch, like Obsidian's own pop-ups. */
@@ -1172,6 +1222,12 @@ body.is-phone:not(.fkm-ios) .fkm-board {
 .is-phone .fkm-note-modal .modal-content {
 	height: 100%;
 	padding: 0;
+}
+
+/* With the keyboard open the note's text ends above it - once it has come up: while it moves,
+   the text behind it stays. */
+body.is-phone:not(.keyboard-animating) .fkm-note-modal .view-content {
+	margin-bottom: var(--fkm-lift);
 }
 
 /* The back arrow below the status bar, level with the top bar's buttons. */
@@ -1213,6 +1269,32 @@ body.fkm-keep .markdown-source-view .fkm-title {
 body.fkm-keep .fkm-card-title {
 	font-weight: 500;
 	font-size: 1em;
+}
+
+/* ===== Obsidian 1.16's native interface on phones =====
+   It draws the title bar's buttons itself and hides the page's own - in the pop-up too, where
+   it draws none: Keep's pin, reminder and archive were gone. */
+body.fkm-keep.is-phone.has-native-chrome .fkm-note-modal .view-header .view-actions {
+	visibility: visible;
+	position: static;
+	min-width: 0;
+}
+
+/* (Android's native title bar is higher; the pop-up's stays level with its back arrow.) */
+body.fkm-keep.is-phone.has-native-chrome .modal.fkm-note-modal {
+	--view-header-height: var(--touch-size-m);
+}
+
+/* In a tab it has room for a few buttons only (undo came to lie on the sidebar's button):
+   undo and redo are in Obsidian's toolbar above the keyboard. */
+body.fkm-keep.is-phone.has-native-chrome .view-actions > .fkm-undo-button,
+body.fkm-keep.is-phone.has-native-chrome .view-actions > .fkm-redo-button {
+	display: none;
+}
+
+/* ===== Computers: the title right under the bar with the buttons, as in Keep ===== */
+body.fkm-keep:not(.is-mobile) .workspace-leaf-content.fkm-titled {
+	--file-margins: 8px var(--file-margins-x) var(--file-margins-y);
 }
 
 /* ===== The pop-up on a computer ===== */
@@ -1259,8 +1341,24 @@ body:not(.is-phone) .fkm-note-modal .view-header {
 /* Keep's bottom bar size. */
 .is-phone .fkm-note-modal .fkm-bottom-bar,
 .is-phone .fkm-new-note-modal .fkm-bottom-bar {
-	min-height: 56px;
-	padding: 4px 12px;
+	position: relative;
+	z-index: 1;
+	min-height: calc(56px + var(--safe-area-inset-bottom, 0px));
+	padding: 4px 12px calc(4px + var(--safe-area-inset-bottom, 0px)); /* clear of the phone's own bar */
+	/* It rises and sinks with the keyboard, moving as the phone moves it. */
+	transform: translateY(calc(-1 * var(--fkm-lift, 0px)));
+	transition: transform 350ms cubic-bezier(0.22, 0.25, 0, 1);
+}
+
+.fkm-ios.is-phone .fkm-note-modal .fkm-bottom-bar {
+	transition: transform 300ms cubic-bezier(0.12, 0, 0.44, 0.99);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.is-phone .fkm-note-modal .fkm-bottom-bar,
+	.fkm-ios.is-phone .fkm-note-modal .fkm-bottom-bar {
+		transition: none;
+	}
 }
 
 .is-phone .fkm-bottom-button {
@@ -1445,12 +1543,24 @@ body.fkm-keep .markdown-source-view.mod-cm6 .cm-line.fkm-extra {
 	display: inline-flex;
 	align-items: center;
 	padding: 0 6px;
+	transform: translateY(var(--fkm-grip-drop, 0px)); /* level with the checkbox */
 	visibility: hidden;
 	color: var(--text-muted);
 	text-indent: 0;
 	-webkit-user-select: none;
 	user-select: none;
 	-webkit-touch-callout: none;
+}
+
+/* (Drawn as a shape, not an icon: see the grip's dots.) */
+.fkm-delete::before {
+	--fkm-x: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M18 6 6 18M6 6l12 12'/%3E%3C/svg%3E");
+	content: "";
+	width: var(--icon-size);
+	height: var(--icon-size);
+	background: currentColor;
+	-webkit-mask: var(--fkm-x) center / contain no-repeat;
+	mask: var(--fkm-x) center / contain no-repeat;
 }
 
 .cm-editor.cm-focused .cm-line.fkm-current .fkm-delete,

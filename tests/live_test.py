@@ -644,6 +644,17 @@ def main():
               got == "- [ ] A\n- [x] B\n- [ ] new" and displayed() == "A\nnew\n--\n✓B", (repr(got), displayed()))
         got = then("- [x] A\n", "", types("n", "ew"))
         check("…also if every item is ticked", got == "- [x] A\n- [ ] new", repr(got))
+        # What's typed in the line above the ticked section stays in it: on Obsidian 1.16 it took
+        # the line break after it along - the text below the list came into the item.
+        wrong = {}
+        for note, at in [("- [x] B\n- [ ] A\n\nText\n", "- [ ] A"), ("- [x] B\n- [ ] A\n", "- [ ] A"), ("- [ ] A\n- [x] B\n\nText\n", "- [ ] A"),
+                         ("- [x] B\n- [ ] A\n\tmore\n\nText\n", "\tmore"), ("- [x] B\n- [ ] A\n> [!note] Title\n> text\n", "- [ ] A"),
+                         ("- [x] B\n- [ ] A\n\n| a | b |\n| - | - |\n| c | d |\n", "- [ ] A"), ("- [x] B\n- [ ] A\n# Head\n", "- [ ] A")]:
+            got = then(note, at, types("n", "ew"))
+            sections = ob.js("return [...window.__tcLeaf.view.editor.cm.contentDOM.querySelectorAll('.fkm-ticked-section')].filter(s => s.offsetHeight > 20).length;")
+            if got != note.replace(at, at + "new", 1) or sections != 1:
+                wrong[note] = (got, sections)
+        check("typing above the ticked section changes nothing below it (text, a callout, a table, a heading), and the section stays", not wrong, wrong)
         got = then("- [x] A\n\n\t- [x] B\n\t- [x] C\n", "- [x] A\n", types("n", "ew"))
         check("…between it and an indented list: that one's items don't become the new item's", got == "- [x] A\n- [ ] new\n\n\t- [x] B\n\t- [x] C\n", repr(got))
         got = then("- [x] A\n\n- [ ] B\n", "- [x] A\n", types("n", "ew"))
@@ -804,8 +815,15 @@ def main():
         check("a ticked item's Shift+Enter lines are struck through too", "line-through" in deco["extra"] and "line-through" in deco["first"], deco)
         ob.js("const p = app.plugins.plugins['full-keep-mode']; p.settings.sinkTicked = true; p.refreshEditors(); return 1;")
 
-        # The drop line while dragging: midway between the two items.
-        open_note("drop line", "- [ ] A\n- [ ] B\n- [ ] C\n- [ ] D\n")
+        # Dragging, like in Keep: the item follows the pointer, the others make room for it where
+        # it would land; let go where it was, everything is back in its place.
+        open_note("making room", "- [ ] A\n- [ ] B\n\tmore of B\n- [ ] C\n- [ ] D\n")
+        tops = """const cm = window.__tcLeaf.view.editor.cm; const lines = [...cm.contentDOM.querySelectorAll('.cm-line')].filter(l => l.textContent.trim());
+            const picture = document.querySelector('.fkm-lines-picture.is-lifted');
+            return { tops: lines.map(l => Math.round(l.getBoundingClientRect().top)), height: Math.round(lines[0].getBoundingClientRect().height),
+                picture: picture && [picture.textContent.trim(), Math.round(picture.getBoundingClientRect().top)], pictures: document.querySelectorAll('.fkm-lines-picture').length,
+                moving: cm.contentDOM.getAnimations({ subtree: true }).length };"""
+        rest = ob.js(tops)
         g = ob.js(line_el("A") + "const r = el.querySelector('.fkm-grip').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 };")
         tgt = ob.js(line_el("C") + "const r = el.getBoundingClientRect(); return { y: r.top + 4 };")
         ob.mouse("mouseMoved", g["x"], g["y"], 0)
@@ -813,15 +831,91 @@ def main():
         for k in range(1, 9):
             ob.mouse("mouseMoved", g["x"], g["y"] + (tgt["y"] - g["y"]) * k / 8)
             time.sleep(0.03)
-        mid = ob.js("""const cm = window.__tcLeaf.view.editor.cm;
-            const textBox = t => { const l = [...cm.contentDOM.querySelectorAll('.cm-line')].find(l => l.textContent.trim().endsWith(t));
-                const w = document.createTreeWalker(l, NodeFilter.SHOW_TEXT); let n; while ((n = w.nextNode())) if (n.textContent.includes(t)) { const r = document.createRange(); r.selectNodeContents(n); return r.getBoundingClientRect(); } };
-            const ind = document.querySelector('.fkm-drop-indicator').getBoundingClientRect();
-            return { line: ind.top + ind.height / 2, midway: (textBox('B').bottom + textBox('C').top) / 2 };""")
+        time.sleep(0.4)
+        held = ob.js(tops)
         ob.mouse("mouseMoved", g["x"], g["y"])
         ob.mouse("mouseReleased", g["x"], g["y"], 0)
         time.sleep(0.6)
-        check("the drop line is midway between the items (within a pixel)", abs(mid["line"] - mid["midway"]) <= 1.0, mid)
+        back = ob.js(tops)
+        shift = [b - a for a, b in zip(rest["tops"], held["tops"])]
+        check("dragging an item: the ones it passes make room, exactly as much as it takes (their further lines too)",
+              len(shift) == 5 and all(abs(s + rest["height"]) <= 1 for s in shift[1:3]) and shift[3:] == [0, 0], (rest, held))
+        check("…and it follows the pointer", held["picture"] is not None and held["picture"][0] == "A"
+              and abs(held["picture"][1] - rest["tops"][0] - (tgt["y"] - g["y"])) <= 2, (held, g, tgt))
+        check("…let go where it was: nothing has changed, and nothing of it is left on screen",
+              back["tops"] == rest["tops"] and back["pictures"] == back["moving"] == 0 and text() == "- [ ] A\n- [ ] B\n\tmore of B\n- [ ] C\n- [ ] D\n", back)
+
+        # Dropped on the last item's lower half, with the ticked section right below it: under it.
+        open_note("onto the last", "- [x] X\n- [ ] A\n- [ ] B\n- [ ] C\n\nText\n")
+        drag("A", 0, "C")
+        check("an item dropped on the lower half of the last one lands below it (with ticked items under the list, too)",
+              text() == "- [x] X\n- [ ] B\n- [ ] C\n- [ ] A\n\nText\n", repr(text()))
+        # A heading as an item's text lines up with the other items' texts.
+        open_note("heading in an item", "- [ ] hello\n- [ ] # hello\n")
+        lefts = ob.js("""return [...window.__tcLeaf.view.editor.cm.contentDOM.querySelectorAll('.cm-line.fkm-item .fkm-gap')].map(g => g.getBoundingClientRect().right);""")
+        check("a heading in an item starts where the other items' texts do", len(lefts) == 2 and abs(lefts[0] - lefts[1]) < 0.6, lefts)
+
+        # Ticking is seen: the item fades, the others glide; then everything stands still.
+        open_note("movement", "- [ ] A\n- [ ] B\n\t- [ ] B1\n- [x] Done\n- [ ] C\n")
+        moved = ob.js(PRELUDE + """const cm = window.__tcLeaf.view.editor.cm; const out = [];
+            const state = () => [cm.contentDOM.getAnimations({ subtree: true }).length > 0, document.querySelectorAll('.fkm-lines-picture').length];
+            const item = t => [...cm.contentDOM.querySelectorAll('.cm-line.fkm-item, .fkm-ghost-child')].find(l => l.textContent.trim() === t);
+            const own = cm.contentDOM.querySelector('.fkm-ticked-section');
+            for (const [t, sel] of [['B', 'input'], ['A', 'input'], ['A', 'input'], ['C', '.fkm-delete']]) { item(t).querySelector(sel).click(); out.push(state()); await wait(550); out.push(state()); }
+            return { out, text: cm.state.doc.toString(), same: own === cm.contentDOM.querySelector('.fkm-ticked-section'),
+                rows: [...cm.contentDOM.querySelectorAll('.fkm-ghost-child')].map(r => [r.fkmRow.line, r.innerText.trim()]) };""")
+        check("ticking, unticking and deleting move the items on screen, and leave nothing behind",
+              moved["out"] == [[True, 2], [False, 0], [True, 1], [False, 0], [True, 1], [False, 0], [True, 1], [False, 0]]
+              and moved["text"] == "- [ ] A\n- [x] B\n\t- [x] B1\n- [x] Done\n", moved)
+        check("…the ticked section is brought up to date, not drawn anew, each row still its item's",
+              moved["same"] and moved["rows"] == [[2, "B"], [3, "B1"], [4, "Done"]], moved)
+        # A key right after a tick, with the items still on their way: it goes by their places, not
+        # by where they're seen just then (Down went past a line).
+        open_note("moving", "- [ ] A\n- [ ] B\n- [ ] C\n- [ ] D\n- [ ] E\n- [x] X\n\nText\n")
+        keys = ob.js(PRELUDE + """const cm = window.__tcLeaf.view.editor.cm; cm.focus(); const at = t => cm.state.doc.toString().indexOf('] ' + t) + 3; const out = [];
+            const item = t => [...cm.contentDOM.querySelectorAll('.cm-line.fkm-item, .fkm-ghost-child')].find(l => l.textContent.trim() === t);
+            const press = (key, keyCode) => cm.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, keyCode, bubbles: true, cancelable: true }));
+            const line = () => cm.state.doc.lineAt(cm.state.selection.main.head).text.slice(-1);
+            for (const [tick, from, key, code] of [['A', 'C', 'ArrowDown', 40], ['A', 'D', 'ArrowUp', 38], ['B', 'D', 'ArrowDown', 40], ['B', 'E', 'ArrowUp', 38]]) {
+                cm.dispatch({ selection: { anchor: at(from) } }); await wait(300); item(tick).querySelector('input').click(); await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                press(key, code); out.push(line()); await wait(400); }
+            return out;""")
+        check("a key pressed while the items are still moving takes the cursor to the right line", keys == ["D", "C", "E", "D"], keys)
+        level = ob.js("""const mid = e => { const r = e.getBoundingClientRect(); return r.top + r.height / 2; };
+            const l = window.__tcLeaf.view.editor.cm.contentDOM.querySelector('.cm-line.fkm-item'); const box = mid(l.querySelector('input'));
+            return [mid(l.querySelector('.fkm-grip')) - box, mid(l.querySelector('.fkm-delete')) - box];""")
+        check("the handle and the x are level with the checkbox (within half a pixel)", all(abs(d) <= 0.51 for d in level), level)
+
+        # Keep's "Delete ticked items", in the note's menu: ticked items and sub-items go, with
+        # their lines; an unticked item under a ticked one stays. Undo brings them back, with
+        # what has been typed since.
+        mixed = "---\nkeep_title: Mixed\n---\nText\n- [ ] A\n\t- [x] A1\n\t\tits line\n\t- [ ] A2\n- [x] B\n\t- [ ] B1 open\n\t\tits line\n- [ ] C\n\n```\n- [x] code\n```\n"
+        open_note("delete ticked", mixed)
+        menu = PRELUDE + """const p = app.plugins.plugins['full-keep-mode']; const view = window.__tcLeaf.view;
+            const pick = async show => { show(); await wait(300); const el = [...document.querySelectorAll('.menu .menu-item')].find(i => i.textContent.trim() === 'Delete ticked items');
+                if (el) el.click(); else document.querySelectorAll('.menu').forEach(m => m.remove()); await wait(900); return !!el; };
+            const undo = async () => { [...document.querySelectorAll('.notice a')].filter(a => a.textContent === 'Undo').at(-1)?.click(); await wait(700); };
+            const at = new MouseEvent('click', { clientX: 200, clientY: 200 });
+            """
+        got = ob.js(menu + """const cm = view.editor.cm; const c = cm.state.doc.toString().indexOf('- [ ] C') + 7; cm.dispatch({ selection: { anchor: c } });
+            const out = { shown: await pick(() => p.showNoteMenu(view, at)), text: cm.state.doc.toString(), left: cm.state.doc.sliceString(0, cm.state.selection.main.head).endsWith('- [ ] C') };
+            out.none = await pick(() => p.showNoteMenu(view, at));
+            cm.dispatch({ changes: { from: cm.state.selection.main.head, insert: '!' }, userEvent: 'input.type' }); await undo(); out.back = cm.state.doc.toString(); return out;""")
+        check("\"Delete ticked items\" deletes ticked items and sub-items only (code, and what's open under a ticked item, stay)",
+              got["shown"] and got["text"] == "---\nkeep_title: Mixed\n---\nText\n- [ ] A\n\t- [ ] A2\n- [ ] B1 open\n\tits line\n- [ ] C\n\n```\n- [x] code\n```\n", got)
+        check("…the cursor stays at its place, and without ticked items the menu doesn't have it", got["left"] and not got["none"], got)
+        check("…Undo brings them back, with what was typed since", got["back"] == mixed.replace("- [ ] C\n", "- [ ] C!\n"), got["back"])
+        got = ob.js(menu + f"""const file = view.file; await view.save(); await app.vault.modify(file, {json.dumps(mixed)}); await wait(600); window.__tcLeaf.detach(); await wait(600);
+            const out = {{ shown: await pick(() => p.showCardMenu(file, at)), text: await app.vault.read(file) }}; await undo(); out.back = await app.vault.read(file); return out;""")
+        check("…also from a card, with the note closed, and undone", got["shown"] and "[x] B" not in got["text"] and "- [ ] B1 open" in got["text"] and got["back"] == mixed, got)
+
+        # A tab that showed a coloured note, showing the board then: the board isn't in that colour.
+        open_note("coloured", "---\nkeep_color: red\n---\nText\n")
+        got = ob.js(PRELUDE + """const p = app.plugins.plugins['full-keep-mode']; const leaf = window.__tcLeaf; const bg = () => getComputedStyle(leaf.view.containerEl).backgroundColor;
+            const out = { note: bg() }; await leaf.openFile(await p.findBoardFile()); await wait(1200);
+            out.board = bg(); out.left = !!leaf.containerEl.closest('.fkm-note-colored') || !!leaf.view.containerEl.closest('.fkm-note-colored'); out.is = !!leaf.view.containerEl.querySelector('.fkm-board'); leaf.detach(); await wait(300); return out;""")
+        check("a board in the tab that showed a coloured note doesn't take its colour",
+              got["is"] and got["note"] in ("rgb(242, 139, 130)", "rgb(92, 43, 41)") and got["board"] != got["note"] and not got["left"], got)
 
         # The note's properties: no text to type in. Enter at the very start of the note,
         # Backspace there, or a cursor put in front of them changes nothing up there.
@@ -1109,7 +1203,7 @@ def main():
         whole = {"format": "full-keep-mode-export", "version": 1, "notes": [
             {"id": "L", "type": "note", "title": long_title, "text": "Hub", "items": [], "order": 2, "color": "DEFAULT", "pinned": False,
              "archived": False, "trashed": False, "labels": [], "created": None, "edited": None, "links": [], "media": []},
-            {"id": "P", "type": "note", "title": "Lean Language", "text": "run\n#eval\n#print", "items": [], "order": 1, "color": "DEFAULT",
+            {"id": "P", "type": "note", "title": "Proof Commands", "text": "run\n#eval\n#print", "items": [], "order": 1, "color": "DEFAULT",
              "pinned": False, "archived": True, "trashed": False, "labels": [], "created": None, "edited": None, "links": [], "media": []}]}
         got = ob.js(PRELUDE + f"""
             const p = app.plugins.plugins['full-keep-mode'];
@@ -1124,7 +1218,7 @@ def main():
         long = next((f for f in got if f["title"].startswith("Universal")), {})
         check("a Keep title too long for a file name stays whole as the note's title (only the name is cut short)",
               long.get("title") == long_title and 0 < len(long.get("name", "")) <= 80, long)
-        lean = next((f for f in got if f["name"] == "Lean Language"), {})
+        lean = next((f for f in got if f["name"] == "Proof Commands"), {})
         check("a Keep note ending in a hashtag (#print) keeps it as text: no label Keep didn't have",
               lean.get("labels") == [], lean)
         check("…and the line is still there (written \\#print: shown as #print, read as no tag)", lean.get("text", "").endswith("\\#eval\n\\#print\n"), lean)
@@ -1136,8 +1230,8 @@ def main():
               got["title"] == long_title and 0 < len(got["name"]) <= 80 and got["name"].startswith("Universal AI"), got)
 
         # A link shows the note it leads to by its title: a new title doesn't rename the file, so
-        # the link still names the file ("Lean Setup for 2027" read where the note was now
-        # "Lean Setup, late 2026").
+        # the link still names the file ("Trip next year" read where the note was now
+        # "Trip, late this year").
         got = ob.js(PRELUDE + r"""if (!app.vault.getAbstractFileByPath(FOLDER)) await app.vault.createFolder(FOLDER);
             const p = app.plugins.plugins['full-keep-mode'];
             const target = await app.vault.create(FOLDER + '/Old name.md', '---\nkeep_title: New title\n---\nThe target\n');
@@ -1175,7 +1269,7 @@ def main():
 
         # One name for a note - its title. A new title keeps the file's name (no second copy after
         # a sync), so the file's name must not show anywhere as a second title: the pop-up's bar
-        # above the note showed "Inbox / Lean Setup for 2027" over "Lean Setup, late 2026".
+        # above the note showed "Inbox / Trip next year" over "Trip, late this year".
         got = ob.js(PRELUDE + r"""if (!app.vault.getAbstractFileByPath(FOLDER)) await app.vault.createFolder(FOLDER);
             const p = app.plugins.plugins['full-keep-mode'];
             const f = await app.vault.create(FOLDER + '/File name 2027.md', '---\nkeep_title: Title late 2026\n---\nSome text\n');
@@ -1526,6 +1620,9 @@ def main():
             check("the Colour button sets the colour", frontmatter("Card B").get("keep_color") == "blue", frontmatter("Card B"))
             colored = ob.js(PRELUDE + "await wait(500); return [...document.querySelectorAll('.fkm-note-modal')].pop()?.classList.contains('fkm-color-blue');")
             check("…and the open pop-up takes the colour, like in Keep", colored, colored)
+            gap = ob.js("""const m = [...document.querySelectorAll('.fkm-note-modal')].pop(); const t = m.querySelector('.fkm-title') ?? m.querySelector('.inline-title');
+                return Math.round(t.getBoundingClientRect().top - m.querySelector('.view-header').getBoundingClientRect().bottom);""")
+            check("the title stands right under the pop-up's buttons, without a big gap", 0 <= gap <= 12, gap)
             press_escape()
             time.sleep(1)
             check("a pinned note moves to the top of the board", card_order()[0] == "Card B", card_order())
