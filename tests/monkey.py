@@ -130,18 +130,20 @@ def hunt(args, pieces):
 
 def hunt_board(args, _):
     """The board: cards, pop-ups, changes from other devices."""
-    wrong = ob.js(f"return await window.__monkeyBoard.open({json.dumps(lt.BOARD)});")
-    found, steps, seed, until = {}, 0, args.seed, time.time() + args.minutes * 60
-    try:
-        if wrong:
-            found.setdefault(group(wrong), []).append({"rule": wrong, "seed": 0, "kind": "(opened)"})
-        while time.time() < until:
-            out = ob.js(f"return await window.__monkeyBoard.run({seed}, 20);")
-            seed, steps = out["next"], steps + out["steps"]
-            for f in out["failures"]:
-                found.setdefault(group(f["rule"]), []).append(f)
-    finally:
-        ob.js("return await window.__monkeyBoard.close();")
+    found, steps, seed = {}, 0, args.seed
+    # A board that fits the screen, then one that's much taller (only the cards near the screen are drawn).
+    for notes in (7, 45):
+        wrong, until = ob.js(f"return await window.__monkeyBoard.open({json.dumps(lt.BOARD)}, {notes});"), time.time() + args.minutes * 30
+        try:
+            if wrong:
+                found.setdefault(group(wrong), []).append({"rule": wrong, "seed": 0, "kind": f"(opened, {notes} notes)"})
+            while time.time() < until:
+                out = ob.js(f"return await window.__monkeyBoard.run({seed}, 20);")
+                seed, steps = out["next"], steps + out["steps"]
+                for f in out["failures"]:
+                    found.setdefault(group(f["rule"]), []).append({**f, "kind": f["kind"] + ("" if notes == 7 else " on a tall board")})
+        finally:
+            ob.js("return await window.__monkeyBoard.close();")
     print(f"board: {steps} steps: {sum(map(len, found.values()))} failures of {len(found)} kinds")
     for fails in sorted(found.values(), key=len, reverse=True):
         print(f"  {len(fails)}x  {fails[0]['rule'][:260]}   (after: {', '.join(sorted({f['kind'] for f in fails}))}; seeds {[f['seed'] for f in fails][:6]})")

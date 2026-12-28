@@ -47,7 +47,7 @@ whenever you want it.
 | Drag cards to reorder, tick items on a card | ✓ |
 | Checklists: ticked items move down, sub-items, two levels | ✓ Keep's exact rules |
 | Drag items, swipe sideways to indent (phone) | ✓ |
-| Note opens over the board (full screen on phones) | ✓ and opens at once: the notes on screen are ready beforehand |
+| Note opens over the board (full screen on phones) | ✓ and opens at once: the notes on screen and the ones you use most are ready beforehand |
 | Links | ✓ Obsidian's `[[links]]` between notes work, also in the pop-up |
 | Your notes from Keep | ✓ imported with their order, colours, labels and sub-items; links between them become Obsidian links |
 
@@ -167,7 +167,8 @@ To install by hand, put `main.js`, `manifest.json` and `styles.css` from the
 
 **Privacy:** everything stays in your vault. The plugin makes no network
 connections; it reads your notes only to show them on the board and to search and
-list your labels.
+list your labels. To have the notes you use most ready, it counts how often each is
+opened: on the device only, not in your vault.
 
 **Good to know:** reminders show up while Obsidian is open, and missed ones
 appear when you open it. Obsidian doesn't let plugins schedule notifications,

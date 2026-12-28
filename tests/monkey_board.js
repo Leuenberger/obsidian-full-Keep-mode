@@ -18,6 +18,16 @@
 	const files = () => app.vault.getMarkdownFiles().filter(f => f.path.startsWith(`${F}/Card `)).sort((a, b) => (a.path < b.path ? -1 : 1));
 	const cards = () => [...leaf.view.containerEl.querySelectorAll(".fkm-card[data-path]")];
 	const cardOf = file => cards().find(c => c.dataset.path === file.path);
+	const frames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+	// Only the cards near the screen are drawn; the others are empty, at their place and as high.
+	const drawn = card => card.childElementCount > 0;
+	const near = (card, more) => { const q = card.getBoundingClientRect(); return q.bottom > -more && q.top < innerHeight + more; };
+	// A note's card, scrolled to like someone would who wants it.
+	const bring = async file => {
+		const card = cardOf(file);
+		if (card && !near(card, -80)) { card.scrollIntoView({ block: "center" }); await frames(); }
+		return cardOf(file);
+	};
 	const popup = () => [...(plugin().openNotes ?? [])].pop() ?? null;
 	const order = () => Math.round(Math.random() * 1e6);
 
@@ -27,8 +37,15 @@
 		const have = cards().map(c => c.dataset.path).sort();
 		if (have.join("|") !== want.map(f => f.path).sort().join("|")) return `the board shows ${have.length} cards instead of ${want.length}`;
 		for (const file of want) {
+			const text = await app.vault.read(file);
 			const card = cardOf(file);
-			const preview = build.cardPreview(await app.vault.read(file), UNIT, plugin().settings);
+			if (!card) return "a card is gone";
+			if (!drawn(card)) {
+				if (near(card, 1000)) return "a card near the screen is empty";
+				if (card.getBoundingClientRect().height < 30) return "an empty card has no height";
+				continue;
+			}
+			const preview = build.cardPreview(text, UNIT, plugin().settings);
 			const items = [...card.querySelectorAll(".fkm-card-item-text")].map(e => e.textContent);
 			const expected = preview.items.filter(i => i.task).map(i => i.text);
 			if (items.join("\n") !== expected.join("\n")) return `a card shows "${items.join(" / ").slice(0, 80)}" instead of "${expected.join(" / ").slice(0, 80)}"`;
@@ -45,8 +62,9 @@
 	}
 
 	async function open(file) {
-		const card = cardOf(file);
+		const card = await bring(file);
 		if (!card) return "no card to open";
+		if (!drawn(card)) return "a card scrolled to is empty";
 		card.click();
 		const m = await until(() => { const p = popup(); return p?.leaf?.view?.file?.path === file.path && p.leaf.view.editor?.cm ? p : null; });
 		if (!m) return `clicking a card opens ${popup()?.leaf?.view?.file?.path ?? "nothing"} instead of ${file.path}`;
@@ -86,7 +104,7 @@
 		return lines.join("\n");
 	}
 
-	const DO = { look: 4, type: 6, tickOpen: 4, tickCard: 6, pin: 2, color: 2, outside: 4, outsideOpen: 4, switch: 3, drag: 3, search: 2, newNote: 2, tab: 1, rename: 1, newTitled: 3, propsTyping: 3,
+	const DO = { look: 4, scroll: 5, type: 6, tickOpen: 4, tickCard: 6, pin: 2, color: 2, outside: 4, outsideOpen: 4, switch: 3, drag: 3, search: 2, newNote: 2, tab: 1, rename: 1, newTitled: 3, propsTyping: 3,
 		retitle: 2, retitleElsewhere: 2, outsideRename: 2, outsideDelete: 1, comeBack: 2 };
 	const gone = new Set(); // notes another device renamed away or deleted: they never come back here
 	// A note's text: its properties first and whole, nothing glued to a "---" ("" if not).
@@ -114,6 +132,19 @@
 		for (const path of gone) if (await app.vault.adapter.exists(path)) return `a note renamed or deleted on another device came back (${path})`;
 		switch (kind) {
 			case "look": return await open(file) ?? await close() ?? await untouched();
+			case "scroll": {
+				const el = leaf.view.containerEl.querySelector(".fkm-board");
+				const empty = new Map(cards().filter(c => !drawn(c)).map(c => [c, c.getBoundingClientRect().height]));
+				for (let k = 0; k < 4; k++) {
+					const by = at([-1500, -600, -200, 200, 600, 1500, null], r());
+					el.scrollTop = by === null ? r() * el.scrollHeight : el.scrollTop + by;
+					await frames();
+					if (cards().some(c => near(c, 0) && !drawn(c))) return "a card on screen is empty";
+				}
+				for (const [c, height] of empty) if (c.isConnected && drawn(c) && Math.abs(c.getBoundingClientRect().height - height) > 0.6) return `a card's height changes as it's drawn (${height} to ${c.getBoundingClientRect().height})`;
+				if (cards().filter(drawn).length > 150) return "cards far away stay drawn";
+				return await untouched();
+			}
 			case "type": {
 				const wrong = await open(file);
 				if (wrong) return wrong;
@@ -139,7 +170,7 @@
 				return await close() ?? await saved(file, text) ?? await untouched(file);
 			}
 			case "tickCard": {
-				const card = cardOf(file);
+				const card = await bring(file);
 				const boxes = [...card.querySelectorAll(".fkm-card-check")];
 				if (!boxes.length) return null;
 				const n = Math.min(boxes.length - 1, Math.floor(r() * boxes.length));
@@ -155,7 +186,7 @@
 			}
 			case "pin": {
 				const was = p.isPinned(file);
-				const button = cardOf(file).querySelector(".fkm-card-pin");
+				const button = (await bring(file)).querySelector(".fkm-card-pin");
 				if (button) button.click(); else await p.togglePin({ file });
 				if (!await until(() => p.isPinned(file) !== was)) return "pinning doesn't pin";
 				return await untouched(file);

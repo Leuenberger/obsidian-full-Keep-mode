@@ -84,6 +84,12 @@ const ARCHIVE_TAG = "archived";
 const BOARD_VIEW = "keep-board"; // the board's view type in .base files
 // Settings that belong to one device rather than the vault (kept out of the synced data.json).
 const DEVICE_SETTINGS = [];
+
+// How often notes are opened on this device (see countUse).
+const USES_KEY = "full-keep-mode-uses";
+const USES_HALF = 14 * 24 * 60 * 60 * 1000; // ms after which a visit counts half
+const USES_KEPT = 100; // notes
+const MOST_USED_READY = 4; // so many of the notes used most are ready to open
 const LABELS_VIEW = "full-keep-mode-labels";
 const COLORS = [
 	{ id: null, name: "Default" },
@@ -1928,7 +1934,9 @@ function checklistExtension(plugin) {
 			while (n > item.line && !doc.line(n).text) n--; // (left there, it would end the list)
 			const prev = doc.line(n);
 			const insert = `\n${pad(item.depth)}${bullet} [${item.mark}] `;
-			return change({ from: prev.to, to: Math.max(lineStart, sel.to), insert }, prev.to + insert.length);
+			// (What's selected can end in front of the next item's text: its "- [ ]" stays out of this one's.)
+			const to = sel.empty ? sel.to : besideBoxes(doc, sel.from, sel.to, insert).to;
+			return change({ from: prev.to, to: Math.max(lineStart, to), insert }, prev.to + insert.length);
 		}
 		const from = Math.max(sel.from, start);
 		const atEnd = sel.to >= last.to;
@@ -2950,6 +2958,7 @@ class FullKeepModeSettingTab extends obsidian.PluginSettingTab {
 module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	async onload() {
 		await this.loadSettings();
+		this.loadUses();
 		this.headerButtons = new Set();
 		this.pinButtons = new Map(); // MarkdownView -> its pin button
 		this.archiveButtons = new Map();
@@ -5374,14 +5383,83 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		return leaf?.view?.containerEl?.querySelector(".fkm-board") ? leaf : null;
 	}
 
+	// ----- the notes used most (on this device) -----------------------------------------------
+	// Their cards stay drawn and the first few are ready to open, wherever they are on the
+	// board. How often a note was opened fades with time: two weeks later it counts half.
+	// Kept on the device only (each has its own favourites, and nothing to sync).
+
+	loadUses() {
+		this.uses = new Map(); // path -> [how often (as of then), when last]
+		const known = this.app.loadLocalStorage?.(USES_KEY);
+		for (const [path, use] of Object.entries(known && typeof known === "object" ? known : {})) {
+			if (Array.isArray(use) && use.every(Number.isFinite) && use.length === 2) this.uses.set(path, use);
+		}
+		this.usesVersion = 0;
+		this.app.workspace.onLayoutReady(() => {
+			if (!this._loaded) return; // turned off (reloaded or updated) in the meantime
+			this.registerEvent(this.app.workspace.on("file-open", file => this.countUse(file)));
+		});
+		this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+			const use = this.uses.get(oldPath);
+			if (!use) return;
+			this.uses.delete(oldPath);
+			this.uses.set(file.path, use);
+			this.saveUses();
+		}));
+		this.registerEvent(this.app.vault.on("delete", file => {
+			if (this.uses.delete(file.path)) this.saveUses();
+		}));
+	}
+
+	saveUses() {
+		this.usesVersion++;
+		this.app.saveLocalStorage?.(USES_KEY, this.uses.size ? Object.fromEntries(this.uses) : null);
+	}
+
+	usedNow(path, now = Date.now()) {
+		const [often, when] = this.uses.get(path) ?? [0, now];
+		return often * 0.5 ** (Math.max(0, now - when) / USES_HALF);
+	}
+
+	// A note was opened (the same one again within a minute is still the same visit).
+	countUse(file) {
+		if (!(file instanceof obsidian.TFile) || file.extension !== "md") return;
+		const now = Date.now();
+		const same = this.lastUse?.path === file.path && now - this.lastUse.at < 60000;
+		this.lastUse = { path: file.path, at: now };
+		if (same) return;
+		this.uses.set(file.path, [this.usedNow(file.path, now) + 1, now]);
+		if (this.uses.size > USES_KEPT) {
+			const least = [...this.uses.keys()].filter(path => path !== file.path).sort((a, b) => this.usedNow(a, now) - this.usedNow(b, now))[0];
+			this.uses.delete(least);
+		}
+		this.saveUses();
+	}
+
+	// The notes used most, of those `which` allows.
+	mostUsed(count, which) {
+		const now = Date.now();
+		return [...this.uses.keys()].map(path => this.app.vault.getAbstractFileByPath(path))
+			.filter(file => file instanceof obsidian.TFile && which(file))
+			.sort((a, b) => this.usedNow(b.path, now) - this.usedNow(a.path, now))
+			.slice(0, count);
+	}
+
 	// ----- the pop-up's editors: the notes on screen are ready before they're tapped -----------
 	// Opening a note spends nearly all its time loading the note into an editor. So the
 	// notes whose cards are on screen are loaded beforehand, out of sight, one by one while
 	// the board sits idle; a tapped card's note then only has to be shown. A loaded editor
 	// follows changes to its note like any open note (and loading writes nothing).
+	// After them the few notes used most, wherever their cards are.
 
 	popupPoolSize() {
-		return obsidian.Platform.isPhone ? 8 : 12;
+		return (obsidian.Platform.isPhone ? 8 : 12) + MOST_USED_READY;
+	}
+
+	// The notes to have ready on this board.
+	notesToLoad(board) {
+		const seen = board.visibleFiles().slice(0, this.popupPoolSize() - MOST_USED_READY);
+		return [...new Set([...seen, ...this.mostUsed(MOST_USED_READY, file => board.cards?.has(file))])];
 	}
 
 	// The pop-up's editor with `file` in it: the one that already has it (waiting if it's
@@ -5479,11 +5557,12 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			this.preloadSoon();
 			return;
 		}
-		const files = board.visibleFiles().slice(0, this.popupPoolSize());
+		const files = this.notesToLoad(board);
 		const pool = (this.popupPool ??= []);
 		const next = files.find(f => !pool.some(e => e.file === f && e.leaf.view?.file === f || e.loading && e.file === f));
 		if (!next) return;
-		const entry = pool.length < this.popupPoolSize() ? this.newPopupEntry()
+		const room = Math.max(this.popupPoolSize() - MOST_USED_READY, files.length);
+		const entry = pool.length < room ? this.newPopupEntry()
 			: pool.filter(e => !e.busy && !e.loading && !files.includes(e.file)).sort((a, b) => a.used - b.used)[0];
 		if (!entry) return;
 		this.preloading = true;
@@ -5562,6 +5641,7 @@ class NoteModal extends obsidian.Modal {
 
 	async onOpen() {
 		(this.plugin.openNotes ??= new Set()).add(this); // the open pop-ups (also for tests: which note is where)
+		if (!this.isNew) this.plugin.countUse(this.file);
 		this.history = []; // notes this pop-up went on from through links
 		this.modalEl.addClass("fkm-note-modal");
 		if (this.isNew) this.modalEl.addClass("fkm-new-note-modal");
@@ -5591,6 +5671,7 @@ class NoteModal extends obsidian.Modal {
 		await this.leaf.openFile(file, { state: { mode: "source" } });
 		forgetHistory(this.leaf);
 		this.showFile(this.leaf.view?.file);
+		this.plugin.countUse(this.file);
 	}
 
 	async openLink(linktext, sourcePath, state) {
@@ -5599,6 +5680,7 @@ class NoteModal extends obsidian.Modal {
 		await this.leaf.openLinkText(linktext, sourcePath, state);
 		forgetHistory(this.leaf);
 		this.showFile(this.leaf.view?.file);
+		this.plugin.countUse(this.file);
 	}
 
 	showFile(file) {
@@ -5850,6 +5932,18 @@ function cardPreview(text, unit, settings, linkTitle = () => null) {
 
 // The board: Keep's cards in columns (Pinned and Others), with the search bar and
 // "Take a note…" on top. A view type of Obsidian's Bases.
+//
+// Every note has its card, at its place and with its height; but what a card shows is drawn
+// only while it's near the screen, and for the notes used most. With hundreds of notes, all
+// cards drawn took more memory than the rest of Obsidian: phones then end the app in the
+// background, and it comes back stuck on Obsidian's logo.
+const NEAR = 1200; // px above and below the screen: cards are drawn there (and emptied twice as far)
+const MOST_USED_DRAWN = 20; // the cards of so many notes used most stay drawn
+const CARD_IMAGE_MAX = 320; // = .fkm-card-image's max-height in styles.css
+const imageShapes = new Map(); // a card's image -> its width / height, once loaded
+// A card's height as it's laid out: in 64ths of a pixel (rounded otherwise, hundreds of empty
+// cards add up to a visible shift), and without the zoom of an animation.
+const exactHeight = card => Math.round(parseFloat(getComputedStyle(card).height) * 64) / 64;
 class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 	constructor(controller, containerEl, plugin) {
 		super(controller);
@@ -5864,16 +5958,33 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 		if (plugin.settings.takeANote) containerEl.appendChild(plugin.takeNoteBar());
 		this.sectionsEl = containerEl.createDiv({ cls: "fkm-board-sections" });
 		this.measureEl = containerEl.createDiv({ cls: "fkm-board-measure" });
+		// A sample of a card's text: when it gets another size (a font has loaded, another font
+		// size or theme), the cards' heights have to be measured again.
+		const sample = containerEl.createDiv({ cls: "fkm-board-measure" });
+		this.sampleEls = ["fkm-card-title", "fkm-card-body"].flatMap(cls => {
+			const el = sample.createDiv({ cls });
+			return [el, el.createSpan({ cls: "fkm-board-sample", text: "The quick brown fox jumps over 13 lazy dogs" })];
+		});
 		this.previews = new Map(); // path -> { made (from which version, with which settings), preview }
+		this.heights = new WeakMap(); // preview -> { rest (what else is on the card), exact (its height), inner }
+		this.columns = []; // the cards of each column, top to bottom
+		this.drawn = new Set(); // the cards that are drawn
 		this.renderToken = 0;
 		this.width = 0;
 		this.renderSoon = obsidian.debounce(() => void this.render(), 60, true);
 		this.resizeObserver = new ResizeObserver(() => {
 			const width = this.boardEl.clientWidth;
 			if (width && Math.abs(width - this.width) > 2) this.layout();
+			else if (width && this.look && this.look !== this.sampleLook()) this.measureAgain();
+			else this.follow(); // (shown again, say)
 			this.renderIfStale();
 		});
 		this.resizeObserver.observe(containerEl);
+		for (const el of this.sampleEls) this.resizeObserver.observe(el);
+		// What scrolls is the board, or the note it's embedded in.
+		this.onScroll = event => {
+			if (event.target.contains?.(this.boardEl)) this.follow();
+		};
 		plugin.boards.add(this);
 		containerEl.addEventListener("scroll", () => plugin.preloadSoon(), { passive: true });
 
@@ -5946,6 +6057,7 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 		this.leafContentEl?.removeClass("fkm-board-leaf", "fkm-has-board-bar");
 		this.plugin.boards.delete(this);
 		this.resizeObserver.disconnect();
+		this.scrollDoc?.removeEventListener("scroll", this.onScroll, { capture: true });
 	}
 
 	isArchive() {
@@ -6011,8 +6123,8 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 	// Keep's masonry: fixed-width columns, each card going to the shortest one.
 	layout() {
 		const width = this.boardEl.clientWidth;
+		this.width = width; // (0: hidden in the meantime; laid out when it's shown again)
 		if (!width || !this.sections) return;
-		this.width = width;
 		const phone = obsidian.Platform.isPhone || width < 520;
 		this.boardEl.toggleClass("fkm-narrow", phone);
 		const gap = phone ? 8 : 16;
@@ -6031,23 +6143,25 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 		this.boardEl.style.setProperty("--fkm-card-width", `${cardWidth}px`);
 		this.boardEl.style.setProperty("--fkm-card-gap", `${gap}px`);
 		const were = this.cardPlaces();
-		// Measure all cards at once (one layout pass), then place them.
+		// Measure the cards, then place them.
 		const all = this.sections.flatMap(section => section.files.map(file => this.cards.get(file)));
-		this.measureEl.replaceChildren(...all);
-		const heights = new Map(all.map(card => [card, card.offsetHeight]));
+		this.measure(all);
 		const sections = [];
+		this.columns = [];
 		for (const section of this.sections) {
 			if (!section.files.length) continue;
 			const sectionEl = createDiv({ cls: "fkm-board-section" });
 			if (section.title) sectionEl.createDiv({ cls: "fkm-board-section-title", text: section.title });
 			const row = sectionEl.createDiv({ cls: "fkm-board-columns" });
-			const cols = Array.from({ length: columns }, () => ({ el: row.createDiv({ cls: "fkm-board-column" }), height: 0 }));
+			const cols = Array.from({ length: columns }, () => ({ el: row.createDiv({ cls: "fkm-board-column" }), height: 0, cards: [] }));
 			for (const file of section.files) {
 				const card = this.cards.get(file);
 				const col = cols.reduce((low, c) => (c.height < low.height ? c : low), cols[0]);
 				col.el.appendChild(card);
-				col.height += heights.get(card) + gap;
+				col.cards.push(card);
+				col.height += Math.round(this.heightOf(card)) + gap;
 			}
+			this.columns.push(...cols.map(col => col.cards));
 			sections.push(sectionEl);
 		}
 		if (this.empty) {
@@ -6058,10 +6172,113 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 				: searching ? "No matching notes" : "Notes you add appear here" });
 			sections.push(empty);
 		}
-		this.measureEl.empty();
 		this.sectionsEl.replaceChildren(...sections);
+		this.drawn = new Set(all.filter(card => card.fkmNote.drawn));
+		this.favourites = null;
+		this.follow();
 		if (were) this.glideCards(were);
 		this.plugin.preloadSoon();
+	}
+
+	// How high each card is with what it shows (without its image: see heightOf).
+	// A few at a time, on copies: never all cards drawn at once. A card that shows the same as
+	// before has the height it had.
+	measure(cards) {
+		const look = this.sampleLook();
+		if (look !== this.look) this.heights = new WeakMap();
+		this.look = look;
+		const unknown = cards.filter(({ fkmNote: note }) => this.heights.get(note.preview)?.rest !== note.rest);
+		for (let i = 0; i < unknown.length; i += 50) {
+			const some = unknown.slice(i, i + 50);
+			const copies = some.map(card => {
+				const copy = card.cloneNode(false);
+				copy.removeAttribute("style");
+				this.fill(copy, card.fkmNote, false);
+				return copy;
+			});
+			this.measureEl.replaceChildren(...copies);
+			copies.forEach((copy, k) => this.heights.set(some[k].fkmNote.preview, {
+				rest: some[k].fkmNote.rest,
+				exact: exactHeight(copy),
+				inner: copy.clientWidth,
+			}));
+		}
+		this.measureEl.empty();
+		for (const card of cards) if (!card.fkmNote.drawn) card.style.height = `${this.heightOf(card)}px`;
+	}
+
+	// The cards' text has another size now: the ones that aren't drawn get their new height
+	// too (each stays in its column until the board is drawn again).
+	measureAgain() {
+		this.measure(this.columns.flat());
+		this.follow();
+	}
+
+	sampleLook() {
+		return this.sampleEls.map(el => {
+			const style = getComputedStyle(el);
+			return `${style.width} ${style.height}`;
+		}).join(", ");
+	}
+
+	// (With its image, once that has been loaded.)
+	heightOf(card) {
+		const { preview, shows } = card.fkmNote;
+		const { exact, inner } = this.heights.get(preview);
+		const shape = shows.image ? imageShapes.get(shows.image) : 0;
+		return exact + (shape ? Math.min(CARD_IMAGE_MAX, inner / shape) : 0);
+	}
+
+	// Draw the cards near the screen and those of the notes used most; empty the others.
+	follow() {
+		this.listen();
+		if (!this.cards || !this.boardEl.clientWidth) return;
+		const height = this.boardEl.ownerDocument.defaultView?.innerHeight ?? window.innerHeight;
+		if (!this.favourites || this.favouritesFrom !== this.plugin.usesVersion) {
+			this.favouritesFrom = this.plugin.usesVersion;
+			this.favourites = new Set(this.plugin.mostUsed(MOST_USED_DRAWN, file => this.cards.has(file)).map(file => this.cards.get(file)));
+		}
+		const wanted = new Set(this.favourites);
+		for (const cards of this.columns) {
+			let from = 0;
+			for (let to = cards.length; from < to;) { // the first card that reaches down to there
+				const middle = (from + to) >> 1;
+				if (cards[middle].getBoundingClientRect().bottom > -NEAR) to = middle;
+				else from = middle + 1;
+			}
+			for (; from < cards.length && cards[from].getBoundingClientRect().top < height + NEAR; from++) wanted.add(cards[from]);
+		}
+		const far = [];
+		for (const card of this.drawn) {
+			if (wanted.has(card)) continue;
+			const rect = card.getBoundingClientRect();
+			if (rect.bottom > -2 * NEAR && rect.top < height + 2 * NEAR) continue;
+			// (Never what's being dragged - a touch ends when what it began on goes - or has the focus.)
+			if (card.hasClass("fkm-dragging") || card.contains(card.ownerDocument.activeElement)) continue;
+			far.push([card, exactHeight(card)]);
+		}
+		for (const [card, was] of far) {
+			card.style.height = `${was}px`;
+			card.empty();
+			card.fkmNote.drawn = false;
+			this.drawn.delete(card);
+		}
+		for (const card of wanted) {
+			if (card.fkmNote.drawn) continue;
+			this.fill(card, card.fkmNote);
+			card.style.height = "";
+			card.fkmNote.drawn = true;
+			this.drawn.add(card);
+		}
+	}
+
+	// (A board can be moved to a window of its own.)
+	listen() {
+		const doc = this.boardEl.ownerDocument;
+		if (doc === this.scrollDoc || !this.plugin.boards.has(this)) return; // (closed)
+		this.scrollDoc?.removeEventListener("scroll", this.onScroll, { capture: true });
+		this.scrollDoc = doc;
+		doc.addEventListener("scroll", this.onScroll, { capture: true, passive: true });
 	}
 
 	// Where the cards on screen are, if what's coming moves them (null: nothing glides).
@@ -6102,28 +6319,66 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 			.filter(file => file instanceof obsidian.TFile);
 	}
 
-	// One note as a Keep card.
+	// One note as a Keep card, still empty: what it shows is put in when it's drawn (fill).
 	card(file, preview) {
 		const plugin = this.plugin;
 		const fm = plugin.frontmatterOf(file);
 		const card = createDiv({ cls: "fkm-card", attr: { "data-path": file.path } });
 		const color = plugin.settings.colorButton ? fm[COLOR_PROPERTY] : null;
 		if (COLORS.some(c => c.id && c.id === color)) card.addClass("fkm-card-colored", `fkm-color-${color}`);
+		const shows = this.shows(file, preview);
+		const rest = JSON.stringify([shows.title, shows.reminder?.text, shows.labels, shows.buttons]); // (what its height depends on besides the preview)
+		card.fkmNote = { file, preview, shows, rest, drawn: false };
+		return card;
+	}
 
-		if (plugin.settings.pinButton && !obsidian.Platform.isPhone) {
-			const pinned = plugin.isPinned(file);
+	// All a card shows of its note, besides the preview of its text.
+	shows(file, preview) {
+		const plugin = this.plugin;
+		const { settings } = plugin;
+		const phone = obsidian.Platform.isPhone;
+		let image = null;
+		if (preview.image) {
+			const target = /^https?:/.test(preview.image) ? null : plugin.app.metadataCache.getFirstLinkpathDest(decodeURI(preview.image), file.path);
+			image = target ? plugin.app.vault.getResourcePath(target) : /^https?:/.test(preview.image) ? preview.image : null;
+		}
+		const reminder = settings.reminders ? plugin.reminderOf(file) : null;
+		return {
+			image,
+			title: plugin.titleOf(file),
+			pinned: settings.pinButton && !phone ? plugin.isPinned(file) : null,
+			reminder: reminder ? { text: plugin.keepDate(reminder, true), past: reminder.isBefore(obsidian.moment()) } : null,
+			labels: plugin.labelsOf(file).filter(l => l.toLowerCase() !== ARCHIVE_TAG),
+			buttons: phone ? null : { reminders: settings.reminders, color: settings.colorButton, archived: plugin.isArchived(file) },
+		};
+	}
+
+	// Draw what a card shows (`image`: false to measure it).
+	fill(card, { file, preview, shows }, image = true) {
+		const plugin = this.plugin;
+		card.empty();
+		if (shows.pinned !== null) {
+			const { pinned } = shows;
 			const pin = card.createDiv({ cls: "fkm-card-pin clickable-icon", attr: { "aria-label": pinned ? "Unpin note" : "Pin note" } });
 			pin.toggleClass("is-pinned", pinned);
 			obsidian.setIcon(pin, pinned ? PINNED_ICON : PIN_ICON);
 			pin.addEventListener("click", () => void plugin.togglePin({ file }));
 		}
-		if (preview.image) {
-			const target = /^https?:/.test(preview.image) ? null : this.plugin.app.metadataCache.getFirstLinkpathDest(decodeURI(preview.image), file.path);
-			const src = target ? this.plugin.app.vault.getResourcePath(target) : /^https?:/.test(preview.image) ? preview.image : null;
-			if (src) card.createEl("img", { cls: "fkm-card-image", attr: { src, loading: "lazy", draggable: "false" } });
+		if (shows.image && image) {
+			const img = card.createEl("img", { cls: "fkm-card-image", attr: { loading: "lazy", draggable: "false" } });
+			// Once it has been loaded its place is known: drawn again, nothing below it moves.
+			const shape = imageShapes.get(shows.image);
+			if (shape) img.style.aspectRatio = String(shape);
+			img.addEventListener("load", () => {
+				if (img.naturalWidth && img.naturalHeight) imageShapes.set(shows.image, img.naturalWidth / img.naturalHeight);
+			});
+			img.addEventListener("error", () => {
+				imageShapes.delete(shows.image);
+				img.style.aspectRatio = "";
+			});
+			img.src = shows.image;
 		}
-		const title = plugin.titleOf(file);
-		if (title) card.createDiv({ cls: "fkm-card-title", text: title });
+		if (shows.title) card.createDiv({ cls: "fkm-card-title", text: shows.title });
 		const body = card.createDiv({ cls: "fkm-card-body" });
 		for (const item of preview.items) {
 			if (item.blank) {
@@ -6145,36 +6400,33 @@ class KeepBoardView extends (obsidian.BasesView ?? class {}) {
 		if (preview.ticked) {
 			body.createDiv({ cls: "fkm-card-ticked", text: `+ ${preview.ticked} ticked item${preview.ticked === 1 ? "" : "s"}` });
 		}
-		if (!title && !preview.items.length && !preview.ticked && !preview.image) body.createDiv({ cls: "fkm-card-empty", text: "Empty note" });
+		if (!shows.title && !preview.items.length && !preview.ticked && !preview.image) body.createDiv({ cls: "fkm-card-empty", text: "Empty note" });
 
-		const chips = card.createDiv({ cls: "fkm-card-chips" });
-		const reminder = plugin.settings.reminders ? plugin.reminderOf(file) : null;
-		if (reminder) {
-			const chip = chips.createSpan({ cls: "fkm-card-chip fkm-card-reminder" });
-			obsidian.setIcon(chip.createSpan({ cls: "fkm-card-chip-icon" }), "bell");
-			chip.createSpan({ text: plugin.keepDate(reminder, true) });
-			if (reminder.isBefore(obsidian.moment())) chip.addClass("is-past");
+		if (shows.reminder || shows.labels.length) {
+			const chips = card.createDiv({ cls: "fkm-card-chips" });
+			if (shows.reminder) {
+				const chip = chips.createSpan({ cls: "fkm-card-chip fkm-card-reminder" });
+				obsidian.setIcon(chip.createSpan({ cls: "fkm-card-chip-icon" }), "bell");
+				chip.createSpan({ text: shows.reminder.text });
+				if (shows.reminder.past) chip.addClass("is-past");
+			}
+			for (const label of shows.labels) chips.createSpan({ cls: "fkm-card-chip", text: label });
 		}
-		for (const label of plugin.labelsOf(file).filter(l => l.toLowerCase() !== ARCHIVE_TAG)) {
-			chips.createSpan({ cls: "fkm-card-chip", text: label });
-		}
-		if (!chips.childElementCount) chips.remove();
 
-		if (!obsidian.Platform.isPhone) {
+		if (shows.buttons) {
 			// Keep's buttons along the bottom of a card, shown on hover.
+			const { reminders, color, archived } = shows.buttons;
 			const actions = card.createDiv({ cls: "fkm-card-actions" });
 			const action = (icon, label, run) => {
 				const el = actions.createSpan({ cls: "clickable-icon", attr: { "aria-label": label } });
 				obsidian.setIcon(el, icon);
 				el.addEventListener("click", event => run(event));
 			};
-			if (plugin.settings.reminders) action("bell", "Remind me", () => new ReminderModal(plugin, file).open());
-			if (plugin.settings.colorButton) action("palette", "Colour", event => plugin.showColorMenu({ file }, event));
-			const archived = plugin.isArchived(file);
+			if (reminders) action("bell", "Remind me", () => new ReminderModal(plugin, file).open());
+			if (color) action("palette", "Colour", event => plugin.showColorMenu({ file }, event));
 			action(archived ? "archive-restore" : "archive", archived ? "Unarchive" : "Archive", () => void plugin.toggleArchive({ file }));
 			action("more-vertical", "More", event => plugin.showCardMenu(file, event));
 		}
-		return card;
 	}
 }
 

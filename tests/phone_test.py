@@ -68,6 +68,46 @@ def tap(p):
     time.sleep(0.8)
 
 
+def finger_drag_check():
+    """A card held and dragged far down a tall board: the board scrolls along under the finger. (The
+    cards left behind aren't drawn any more; the one the finger began on must stay: a touch
+    ends with what it began on.)"""
+    # (The tests before leave their note open, on a phone over the whole screen.)
+    js(PRE + "[...(app.plugins.plugins['full-keep-mode'].openNotes ?? [])].forEach(m => m.close()); await wait(500); document.querySelectorAll('.modal-container').forEach(m => m.remove()); return 1;")
+    lt.open_board({f"Card F{i}": 500 - i for i in range(10, 90)})
+    js(PRE + """const F = '%s'; for (const f of app.vault.getAbstractFileByPath(F).children.filter(f => /^Card F/.test(f.name))) await app.vault.append(f, 'More of its text\\n'.repeat(3 + f.basename.length + f.stat.ctime %% 5)); await wait(2000);""" % lt.FOLDER)
+    try:
+        ob.call("Emulation.setTouchEmulationEnabled", enabled=True, maxTouchPoints=1)
+        at = js(PRE + """const el = window.__fkmBoard.view.containerEl.querySelector('.fkm-board'); el.scrollTop = 0; await wait(400);
+            const r = [...el.querySelectorAll('.fkm-card')].find(c => c.dataset.path.endsWith('/Card F10.md')).querySelector('.fkm-card-text').getBoundingClientRect(); return { x: r.left + 20, y: r.top + 8, bottom: Math.min(el.getBoundingClientRect().bottom, innerHeight) };""")
+        touch = lambda kind, y: ob.call("Input.dispatchTouchEvent", type=kind, touchPoints=[] if kind == "touchEnd" else [{"x": at["x"], "y": y}])
+        scrolled = "return window.__fkmBoard.view.containerEl.querySelector('.fkm-board').scrollTop;"
+        touch("touchStart", at["y"])
+        time.sleep(0.6)
+        far, end = 0, time.time() + 15
+        for k in range(200):
+            touch("touchMove", at["bottom"] - 6 - k % 2)
+            time.sleep(0.05)
+            far = js(scrolled)
+            if far > 4500 or time.time() > end:
+                break
+        touch("touchMove", at["bottom"] - 300)
+        time.sleep(0.4)
+        stopped = js(scrolled)
+        time.sleep(0.4)
+        target = js(f"return document.elementFromPoint({at['x']}, {at['bottom'] - 300})?.closest('.fkm-card')?.dataset.path ?? null;")
+        still = js(scrolled) == stopped
+        touch("touchEnd", 0)
+        time.sleep(1.5)
+        order = js(PRE + f"""const f = p => app.metadataCache.getFileCache(app.vault.getAbstractFileByPath(p) ?? {{}})?.frontmatter?.keep_order ?? null;
+            return {{ card: f('{lt.FOLDER}/Card F10.md'), target: {json.dumps(target)} && f({json.dumps(target)}), ghosts: document.querySelectorAll('.fkm-drag-ghost').length }};""")
+        lt.check("a card held and dragged far down a tall board follows the finger and lands there",
+                 far > 3500 and still and target and order["ghosts"] == 0 and order["card"] != 490 and abs(order["card"] - order["target"]) <= 1, (far, still, order))
+    finally:
+        ob.call("Emulation.setTouchEmulationEnabled", enabled=False)
+        js(PRE + """window.__fkmBoard.detach(); const d = app.vault.getAbstractFileByPath('%s'); for (const f of [...d.children]) await app.vault.trash(f, true); await app.vault.trash(d, true); await wait(500);""" % lt.FOLDER)
+
+
 def swipe(text, dx, hold=0, dy=2):
     """Touches as the phone sends them, sideways over an item."""
     return js(CM + f"""const l = [...cm.contentDOM.querySelectorAll('.cm-line')].find(l => l.textContent.includes({json.dumps(text)}));
@@ -580,6 +620,7 @@ def main():
 
         keyboard()
         native_buttons()
+        finger_drag_check()
         edges()
     finally:
         js(PRE + f"""document.querySelectorAll('.modal-container').forEach(m => m.remove()); document.documentElement.style.removeProperty('--keyboard-height');

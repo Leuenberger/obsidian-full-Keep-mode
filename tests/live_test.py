@@ -306,6 +306,128 @@ def frontmatter(name):
 def modal_open():
     return ob.js("return [...document.querySelectorAll('.modal-container .fkm-note-modal')].filter(m => !m.closest('[data-tc-hidden]')).length;")
 
+TALL = """const p = app.plugins.plugins['full-keep-mode']; const board = p.boardOf(window.__fkmBoard); const el = board.boardEl;
+    const frames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const cards = () => [...el.querySelectorAll('.fkm-board-column .fkm-card')]; const drawn = c => c.childElementCount > 0;
+    const named = name => cards().find(c => c.dataset.path.endsWith('/' + name + '.md'));
+    const top = el.querySelector('.fkm-board-sections'); const place = c => { const q = c.getBoundingClientRect(), o = top.getBoundingClientRect(); return [q.left - o.left, q.top - o.top, q.height].map(n => Math.round(n * 10) / 10).join(' '); };
+    const places = () => Object.fromEntries(cards().map(c => [c.dataset.path, place(c)]));
+    const moved = (a, b) => Object.keys(a).filter(k => a[k].split(' ').some((n, i) => Math.abs(n - b[k].split(' ')[i]) > 0.6));
+    const onScreen = () => cards().filter(c => { const q = c.getBoundingClientRect(); return q.bottom > 0 && q.top < innerHeight; });
+    const to = async y => { el.scrollTop = y; await frames(); };
+"""
+
+
+def enter_over_selection_check():
+    """Enter with something selected, from every place in a small list to every other: a
+    "- [ ]" never gets into an item's text, and what isn't selected stays."""
+    open_note("enter over", "- [ ] A")
+    got = ob.js(PRELUDE + """const cm = window.__tcLeaf.view.editor.cm; if (window.__tcLeaf.view.file.path !== FOLDER + '/enter over.md') throw new Error('not the test note');
+        const enter = (text, a, b) => { cm.dispatch({ changes: { from: 0, to: cm.state.doc.length, insert: text }, filter: false }); cm.dispatch({ selection: { anchor: a, head: b } });
+            const sel = cm.state.selection.main; if (cm.state.doc.toString() !== text || sel.empty) return null;
+            cm.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
+            return { text: cm.state.doc.toString(), at: cm.state.selection.main.head, from: sel.from, to: sel.to }; };
+        const words = t => t.replace(/^[ \\t]*- \\[.\\] ?/gm, '').replace(/[^A-Za-z]/g, ''); let tried = 0; const wrong = [];
+        for (const text of ['- [ ] A\\n\\tQr\\n\\t- [ ] B\\n- [ ] C', '- [ ] \\n\\tQ\\n- [ ] ', '- [ ] A\\n\\tQr\\n- [x] D\\n\\tU\\n- [ ] C'])
+            for (let a = 0; a < text.length; a++) for (let b = a + 1; b <= text.length; b++) {
+                const r = enter(text, a, b); if (!r) continue; tried++;
+                const kept = words(text.slice(0, r.from)) + words(text.slice(r.to));
+                if (/\\[.\\].*\\[.?\\]/.test(r.text) || /[^-\\s].*- \\[/.test(r.text) || [...kept].some(c => !r.text.includes(c))) wrong.push([text.slice(0, a) + '<' + text.slice(a, b) + '>' + text.slice(b), r.text]);
+            }
+        const one = (text, a, b) => { const r = enter(text, a, b); return r.text.slice(0, r.at) + '|' + r.text.slice(r.at); };
+        return { tried, wrong: wrong.slice(0, 5), line: one('- [ ] A\\n\\tQr\\n- [ ] B', 8, 12), text: one('- [ ] A\\n\\tQr\\n- [ ] B', 9, 12) };""")
+    check("Enter over a selection, from everywhere to everywhere in a list: no \"- [ ]\" gets into the text, nothing else goes",
+          got["tried"] > 500 and not got["wrong"] and got["line"] == "- [ ] A\n- [ ] |\n- [ ] B" and got["text"] == "- [ ] A\n- [ ] |B", got)
+
+
+def tall_board_check():
+    """A board much taller than the screen: only the cards near it are drawn, and nobody notices."""
+    made = ob.js(PRELUDE + """const canvas = createEl('canvas'); canvas.width = 300; canvas.height = 200; canvas.getContext('2d').fillRect(0, 0, 300, 200);
+        const blob = await new Promise(r => canvas.toBlob(r)); await app.vault.createBinary(FOLDER + '/Tall picture.png', await blob.arrayBuffer());
+        for (let i = 10; i < 70; i++) {
+            const lines = Array.from({ length: 1 + i * 7 % 17 }, (_, k) => (i % 3 ? '- [' + (k % 4 === 3 ? 'x' : ' ') + '] ' : '') + 'Line ' + k + ' of the tall board' + ' and more'.repeat((i + k) % 6));
+            await app.vault.create(FOLDER + '/Card T' + i + '.md', '---\\nkeep_order: ' + (100 - i) + '\\n---\\n' + (i === 40 ? '![[Tall picture.png]]\\n' : '') + lines.join('\\n') + '\\n');
+        }
+        await wait(2500);""" + TALL + "return cards().length;")
+    check("a tall board has a card for every note", made == 63, made)
+    first = ob.js(PRELUDE + TALL + """p.uses.clear(); p.saveUses(); await to(0); board.layout(); await frames();
+        return { all: cards().length, drawn: cards().filter(drawn).length, blank: onScreen().filter(c => !drawn(c)).length,
+            far: cards().filter(c => c.getBoundingClientRect().top > innerHeight + 2500).every(c => !drawn(c)), flat: cards().filter(c => c.offsetHeight < 30).length };""")
+    check("…only the ones near the screen are drawn; the others are there, as high as they'll be",
+          first["blank"] == 0 and first["flat"] == 0 and first["far"] and 5 < first["drawn"] < first["all"], first)
+    trip = ob.js(PRELUDE + TALL + """await to(0); let blank = 0; const slow = async (from, by) => { for (let y = from; by > 0 ? y < el.scrollHeight : y > -400; y += by) { await to(Math.max(0, y)); blank += onScreen().filter(c => !drawn(c)).length; } };
+        await slow(0, 400); await wait(600); const down = places(); const height = el.scrollHeight; const topEmpty = !drawn(cards()[0]);
+        await slow(el.scrollHeight, -400); const up = places();
+        await to(el.scrollHeight * 0.6); blank += onScreen().filter(c => !drawn(c)).length; await to(0); blank += onScreen().filter(c => !drawn(c)).length;
+        return { blank, moved: moved(down, up), moved2: moved(up, places()), same: height === el.scrollHeight, topEmpty };""")
+    check("scrolling through it, slowly or in one go: no card on screen is ever empty, and none moves",
+          trip == {"blank": 0, "moved": [], "moved2": [], "same": True, "topEmpty": True}, trip)
+    picture = ob.js(PRELUDE + TALL + """const c = named('Card T40'); c.scrollIntoView({ block: 'center' }); await wait(800); const before = c.offsetHeight; const img = c.querySelector('img');
+        const shown = [img?.naturalWidth, Math.round(img?.offsetWidth / img?.offsetHeight * 10) / 10]; await to(0); const empty = !drawn(c); const kept = c.offsetHeight;
+        board.renderSoon(); await wait(900); const again = named('Card T40'); const anew = again.offsetHeight; again.scrollIntoView({ block: 'center' }); await frames(); const back = again.offsetHeight; await to(0);
+        return { shown, same: [kept, anew, back].map(h => h - before), empty };""")
+    check("a card with a picture keeps its height while it isn't drawn, and when the board is drawn anew",
+          picture["shown"] == [300, 1.5] and all(abs(d) <= 1 for d in picture["same"]) and picture["empty"], picture)
+    size = ob.js(PRELUDE + TALL + """await to(0); const was = cards().map(c => c.offsetHeight); el.style.fontSize = '21px'; await wait(500);
+        const far = cards().filter(c => !drawn(c)); const told = new Map(far.map(c => [c, c.getBoundingClientRect().height])); let wrong = 0, blank = 0;
+        for (let y = 0; y < el.scrollHeight; y += 400) { await to(y); blank += onScreen().filter(c => !drawn(c)).length; for (const [c, h] of told) if (drawn(c) && Math.abs(c.getBoundingClientRect().height - h) > 0.6 && !c.querySelector('img')) wrong++; }
+        el.style.fontSize = ''; await wait(500); await to(0); return { wrong, blank, bigger: far.length, back: cards().map(c => c.offsetHeight).filter((h, i) => Math.abs(h - was[i]) > 1).length };""")
+    check("a bigger font: the cards that aren't drawn get their new height too (and the old one back)",
+          size["wrong"] == 0 and size["blank"] == 0 and size["bigger"] > 10 and size["back"] == 0, size)
+    used = ob.js(PRELUDE + TALL + """const f = app.vault.getAbstractFileByPath(FOLDER + '/Card T65.md'); const c = named('Card T65'); const before = drawn(c); c.click(); await wait(1200);
+        const note = [...p.openNotes].pop()?.leaf?.view?.file?.basename; [...p.openNotes].forEach(m => m.closeForGood()); await wait(400); await to(300); await to(0);
+        const stays = drawn(named('Card T65')); board.renderSoon(); await wait(700); const anew = drawn(named('Card T65')) && !drawn(named('Card T64')); let ready = false;
+        for (let i = 0; i < 100 && !ready; i++) { await wait(200); ready = p.popupPool.some(e => e.file === f && !e.loading && e.leaf.view?.file === f); }
+        const kept = Object.keys(app.loadLocalStorage('full-keep-mode-uses') ?? {}); await app.fileManager.renameFile(f, FOLDER + '/Card T65 renamed.md'); await wait(900);
+        const renamed = [...p.uses.keys()]; const follows = drawn(named('Card T65 renamed')); await app.vault.trash(f, true); await wait(900);
+        return { before, note, stays, anew, ready, kept, renamed, follows, gone: p.uses.size, blank: onScreen().filter(c => !drawn(c)).length };""")
+    path = FOLDER + "/Card T65"
+    check("the notes used most stay drawn and ready to open, however far down the board they are",
+          used == {"before": False, "note": "Card T65", "stays": True, "anew": True, "ready": True, "kept": [path + ".md"], "renamed": [path + " renamed.md"], "follows": True, "gone": 0, "blank": 0}, used)
+    # Where else a board can be: a hidden tab, a note it's embedded in, a window of its own.
+    look = """const look = (root, w = window) => { const all = [...root.querySelectorAll('.fkm-board-column .fkm-card')]; const on = all.filter(c => { const q = c.getBoundingClientRect(); return q.height && q.bottom > 0 && q.top < w.innerHeight; });
+        return { all: all.length, on: on.length, blank: on.filter(c => !drawn(c)).length, some: all.some(c => !drawn(c)) }; };"""
+    fine = lambda looks: all(l["all"] == 62 and l["blank"] == 0 and l["some"] for l in looks) and any(l["on"] for l in looks)
+    hidden = ob.js(PRELUDE + TALL + look + """await to(1700); const l = newTab(); app.workspace.setActiveLeaf(l); await wait(400); await app.vault.append(app.vault.getAbstractFileByPath(FOLDER + '/Card T50.md'), 'Changed while hidden\\n');
+        await wait(900); l.detach(); app.workspace.setActiveLeaf(window.__fkmBoard, { focus: true }); await frames(); const first = look(el); await wait(900); const c = named('Card T50'); c.scrollIntoView({ block: 'center' }); await frames();
+        return { looks: [first, look(el)], changed: named('Card T50').textContent.includes('Changed while hidden') };""")
+    check("a tab shown again has its cards drawn, also what changed meanwhile", fine(hidden["looks"]) and hidden["changed"], hidden)
+    inside = ob.js(PRELUDE + TALL + look + """const f = await app.vault.create(FOLDER + '/Tall picture around.md', 'Above\\n\\n'.repeat(5) + '![[' + FOLDER + '/board.base]]\\n\\n' + 'Below\\n\\n'.repeat(5)); const l = newTab();
+        await l.openFile(f, { state: { mode: 'preview' } }); app.workspace.setActiveLeaf(l, { focus: true }); await wait(3000); const b = [...l.view.containerEl.querySelectorAll('.fkm-board')].find(e => e.clientWidth); if (!b) return [];
+        const scroller = [l.view.containerEl.querySelector('.markdown-preview-view'), b].find(e => e.scrollHeight > e.clientHeight + 500); const looks = [];
+        for (const y of [0, 900, 2500, 1e6, 700, 0]) { scroller.scrollTop = y; await frames(); await frames(); looks.push(look(b)); } l.detach(); app.workspace.setActiveLeaf(window.__fkmBoard, { focus: true }); await wait(500); return looks;""")
+    check("a board embedded in a note draws the cards the note is scrolled to", inside and fine(inside), inside)
+    other = ob.js(PRELUDE + TALL + look + """const l = app.workspace.createLeafBySplit(window.__fkmBoard, 'vertical'); await l.openFile(app.vault.getAbstractFileByPath(FOLDER + '/board.base')); await wait(1500); app.workspace.moveLeafToPopout(l, { size: { width: 700, height: 600 } }); await wait(3000);
+        const b = l.view.containerEl.querySelector('.fkm-board'); const w = b.ownerDocument.defaultView; const looks = [look(b, w)]; for (const y of [1500, 4000, 1e6, 0]) { b.scrollTop = y; await wait(250); looks.push(look(b, w)); }
+        const own = w !== window; l.detach(); await wait(900); app.workspace.setActiveLeaf(window.__fkmBoard, { focus: true }); return { own, looks, left: [...p.boards].filter(x => !x.boardEl.isConnected).length };""")
+    check("…and one in a window of its own; closed, nothing of it stays", other["own"] and fine(other["looks"]) and other["left"] == 0, other)
+    # Dragging a card from the top far down: the board scrolls along, the card arrives there.
+    ob.js(PRELUDE + TALL + "await to(0);")
+    a = card_center("Card T10")
+    box = ob.js("const r = window.__fkmBoard.view.containerEl.querySelector('.fkm-board').getBoundingClientRect(); return { x: r.left, bottom: Math.min(r.bottom, innerHeight) };")
+    ob.mouse("mouseMoved", a["x"], a["y"], 0)
+    ob.mouse("mousePressed", a["x"], a["y"])
+    ob.mouse("mouseMoved", a["x"] + 10, a["y"] + 10)
+    far = 0
+    for k in range(60):
+        ob.mouse("mouseMoved", a["x"] + k % 2, box["bottom"] - 8)
+        time.sleep(0.15)
+        far = ob.js("return window.__fkmBoard.view.containerEl.querySelector('.fkm-board').scrollTop;")
+        if far > 1800:
+            break
+    ob.mouse("mouseMoved", a["x"], box["bottom"] - 250)
+    time.sleep(0.3)
+    target = ob.js(TALL + f"return document.elementFromPoint({a['x']}, {box['bottom'] - 250})?.closest('.fkm-card')?.dataset.path ?? null;")
+    ghost = ob.js("return document.querySelectorAll('.fkm-drag-ghost').length;")
+    ob.mouse("mouseReleased", a["x"], box["bottom"] - 250)
+    time.sleep(1.5)
+    order = ob.js(PRELUDE + f"""const f = n => app.metadataCache.getFileCache(app.vault.getAbstractFileByPath(n))?.frontmatter?.keep_order;
+        return [f(FOLDER + '/Card T10.md'), {json.dumps(target)} && f({json.dumps(target)}), document.querySelectorAll('.fkm-drag-ghost').length];""")
+    check("a card dragged from the top far down the board lands there", ghost == 1 and target and far > 1000 and order[2] == 0 and order[0] != 90 and abs(order[0] - order[1]) <= 1, (far, ghost, order))
+    left = ob.js(PRELUDE + TALL + """await to(0); for (const f of app.vault.getAbstractFileByPath(FOLDER).children.filter(f => /^(Card T|Tall picture)/.test(f.name))) await app.vault.trash(f, true); await wait(1500); return cards().length;""")
+    check("…and the tall board's notes go again", left == 3, left)
+
+
 def scroll_check():
     open_note("scrolling", "".join(f"Line {i}\n" for i in range(80)) + "\n- [ ] A\n- [ ] B\n- [ ] C\n")
     ob.js(PRELUDE + "window.__tcLeaf.view.editor.cm.scrollDOM.scrollTop = 1e6; await wait(400);")
@@ -735,6 +857,7 @@ def main():
               (got, cut) == ("- [ ] MilkButter\n- [x] Eggs\n", "\n- [ ] Bread\n- [ ] "), (repr(got), repr(cut)))
         got = then(shop, "Bread", lambda: (key("a", 65, 2), key("Backspace", 8)))
         check("…and select all, then Backspace: the ticked item stays, in the ticked section", got == "\n- [x] Eggs", repr(got))
+        enter_over_selection_check()
 
         # The properties stay the first thing in a note, whole, whatever comes in and when
         # (a new note's title made them come in under the cursor: the text typed next landed
@@ -2005,6 +2128,7 @@ def main():
             ob.js(PRELUDE + "[...document.querySelectorAll('.fkm-edit-labels-modal button')].find(b => b.textContent === 'Done').click(); await wait(300);")
             time.sleep(0.5)
             check("…and the board shows all notes again", len(card_order()) == 3, card_order())
+            tall_board_check()
             ob.js("window.__fkmBoard.detach();")
 
         print("Archive and reminders")

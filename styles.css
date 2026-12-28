@@ -981,6 +981,11 @@ body.is-phone:not(.fkm-ios) .fkm-board {
 	margin-bottom: 0;
 }
 
+.fkm-board-sample {
+	display: inline-block;
+	white-space: nowrap;
+}
+
 .fkm-board-empty {
 	display: flex;
 	flex-direction: column;
