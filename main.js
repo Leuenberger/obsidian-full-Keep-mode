@@ -3143,13 +3143,14 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		for (const type of ["pointerdown", "touchstart", "keydown", "input", "wheel", "scroll"]) {
 			this.registerDomEvent(document, type, input, { capture: true, passive: true });
 		}
+		const starting = !this.app.workspace.layoutReady; // Obsidian itself, not only the plugin
 		this.app.workspace.onLayoutReady(() => {
 			if (!this._loaded) return; // turned off (reloaded or updated) in the meantime
 			this.labelsSidebarShown = this.settings.labelsSidebar;
 			if (this.settings.labelsSidebar) void this.openLabelsView(false);
 			// The board as the home screen, like Keep: at start, and on phones instead of
 			// an empty "New tab" (e.g. after closing the board by accident).
-			if (this.settings.boardAsHome) void this.showBoardHome(true);
+			if (this.settings.boardAsHome) void this.showBoardHome(true, null, starting);
 			this.registerEvent(this.app.workspace.on("active-leaf-change", leaf => {
 				if (this.settings.boardAsHome && obsidian.Platform.isPhone && leaf?.view?.getViewType?.() === "empty") {
 					void this.showBoardHome(false, leaf);
@@ -4539,10 +4540,37 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		return view instanceof KeepBoardView ? view : null;
 	}
 
+	// The tabs with a board ({ leaf, path: its .base file, view: the name of the view it shows }),
+	// also those Obsidian hasn't loaded yet: after a start, a tab in the background only knows
+	// which file it will show.
+	async boardTabs() {
+		const tabs = [];
+		for (const leaf of this.app.workspace.getLeavesOfType("bases")) {
+			const { file: path, viewName: view } = leaf.getViewState().state ?? {};
+			let board = this.boardOf(leaf) || new RegExp(`type: ${BOARD_VIEW}`).test(leaf.view.data ?? "");
+			if (!board && leaf.isDeferred) {
+				const file = this.app.vault.getFileByPath(path ?? "");
+				const views = file ? this.viewsOf(await this.app.vault.cachedRead(file)) : [];
+				board = (views.find(v => v.name === view) ?? views[0])?.type === BOARD_VIEW;
+			}
+			if (board) tabs.push({ leaf, path, view });
+		}
+		return tabs;
+	}
+
+	// The views a .base file describes.
+	viewsOf(text) {
+		try {
+			const views = obsidian.parseYaml(text)?.views;
+			return Array.isArray(views) ? views.filter(Boolean) : [];
+		} catch {
+			return []; // (not readable)
+		}
+	}
+
 	// The board to show a label on: an open one, or else the first .base file with a board.
 	async openBoard() {
-		const open = this.app.workspace.getLeavesOfType("bases").filter(leaf => this.boardOf(leaf)
-			|| new RegExp(`type: ${BOARD_VIEW}`).test(leaf.view?.data ?? ""));
+		const open = (await this.boardTabs()).map(tab => tab.leaf);
 		let leaf = open.find(l => l === this.app.workspace.getMostRecentLeaf()) ?? open[0];
 		if (!leaf) {
 			const file = await this.findBoardFile();
@@ -4570,13 +4598,18 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	}
 
 	// Show the board: an open one, or else the first .base file with a board (at start in
-	// its own tab unless the current tab is empty; `into`: that empty tab).
-	async showBoardHome(atStart, into = null) {
-		const open = this.app.workspace.getLeavesOfType("bases").find(leaf => this.boardOf(leaf)
-			|| new RegExp(`type: ${BOARD_VIEW}`).test(leaf.view?.data ?? ""));
+	// its own tab unless the current tab is empty; `into`: that empty tab). `tidy`: tabs that
+	// show just the same (e.g. of notes opened with Ctrl+click before) become one.
+	async showBoardHome(atStart, into = null, tidy = false) {
+		const tabs = await this.boardTabs();
+		const front = this.app.workspace.getMostRecentLeaf();
+		// (At start not an archive from the background: a home screen shows the notes.)
+		const open = (tabs.find(tab => tab.leaf === front) ?? tabs.find(tab => !/archiv/i.test(tab.view))
+			?? (atStart ? null : tabs[0]))?.leaf;
 		if (open && !into) {
 			this.app.workspace.setActiveLeaf(open, { focus: false });
 			this.app.workspace.revealLeaf(open);
+			if (tidy) this.closeSameBoards(tabs, open);
 			return;
 		}
 		const file = await this.findBoardFile();
@@ -4593,6 +4626,18 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		const leaf = empty ? active : this.app.workspace.getLeaf("tab");
 		await leaf.openFile(file);
 		if (atStart) this.app.workspace.setActiveLeaf(leaf, { focus: false });
+	}
+
+	// Of the boards side by side in the same row of tabs that show the same, only one stays
+	// (`keep`, or else the first). Not of pinned or linked tabs.
+	closeSameBoards(tabs, keep) {
+		const stay = tabs.filter(tab => tab.leaf === keep);
+		for (const tab of tabs) {
+			if (tab.leaf === keep) continue;
+			const same = stay.some(other => other.leaf.parent === tab.leaf.parent && other.path === tab.path && other.view === tab.view);
+			if (same && !tab.leaf.getViewState().pinned && !tab.leaf.group) tab.leaf.detach();
+			else stay.push(tab);
+		}
 	}
 
 	// From the side menu or a label on a note: "notes", "reminders", "archive" or "label:<name>".

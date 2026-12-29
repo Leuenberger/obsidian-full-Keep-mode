@@ -94,7 +94,8 @@ whenever you want it.
   just the board's tab, so you can switch tabs and come back to it.
 - **Ctrl/Cmd+click** (or middle-click) a card, or a link in an open note: a new
   tab opens with the board and that note over it, like in Keep's website.
-- **The board is your home screen**: it opens when Obsidian starts.
+- **The board is your home screen**: it opens when Obsidian starts, and tabs that
+  show the very same board become one (pinned ones stay).
 - **"Take a note…"** opens a new note with the title ready to type; closed
   untouched, it's thrown away.
 - **Notes** have pin, colour, reminder and archive buttons in the top bar,
@@ -210,6 +211,7 @@ open -a Obsidian --args --remote-debugging-port=9222
 pip install websocket-client pillow
 python tests/live_test.py                 # the tests (keep the Obsidian window visible)
 python tests/phone_test.py                # the same Obsidian in its phone layout
+python tests/start_test.py                # which tabs are open after a start (--phone too)
 python tests/record_board_demo.py         # re-records docs/board.gif (--dark: board-dark.gif)
 python tests/record_demo.py               # re-records docs/demo.gif
 ```

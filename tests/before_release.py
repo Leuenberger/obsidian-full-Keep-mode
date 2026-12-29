@@ -35,6 +35,8 @@ STEPS = [
     ("the vault's notes, read by the old and the new version", ["release_check.py", vault, tag]),
     ("fixed tests", ["live_test.py"]),
     ("fixed tests, phone", ["phone_test.py"]),
+    ("the tabs after a start", ["start_test.py"]),
+    ("the tabs after a start, phone", ["start_test.py", "--phone"]),
     ("random editing", monkey("--vault", vault)),
     ("random use of the board", monkey("--board")),
     ("random editing, phone", monkey("--vault", vault, "--phone")),
@@ -52,7 +54,7 @@ def step(name, script, args, port):
     run = subprocess.run([sys.executable, "-X", "utf8", str(HERE / script), *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
                          env={**os.environ, "FKM_PORT": port})
     lines = (run.stdout + run.stderr).splitlines()
-    if script in ("live_test.py", "phone_test.py"):  # of these only what matters
+    if script in ("live_test.py", "phone_test.py", "start_test.py"):  # of these only what matters
         lines = [line for line in lines if "FAIL" in line or "skipped" in line or "Error" in line] + lines[-1:]
         if any("skipped" in line for line in lines):
             run.returncode = 1

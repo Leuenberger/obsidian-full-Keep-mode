@@ -8,7 +8,12 @@
 	// a busy computer no frame comes for a while, and they'd be met halfway).
 	const allDrawn = async () => {
 		await sleep(350);
-		for (let k = 0; k < 12; k++) await Promise.race([new Promise(r => requestAnimationFrame(r)), sleep(1500)]);
+		const frames = async n => { for (let k = 0; k < n; k++) await Promise.race([new Promise(r => requestAnimationFrame(r)), sleep(1500)]); };
+		await frames(12);
+		// What glides starts with the first frame drawn: that can have been only just now.
+		const moving = document.getAnimations().filter(a => a.playState !== "finished" && a.effect?.getComputedTiming().endTime < 2000);
+		await Promise.race([Promise.allSettled(moving.map(a => a.finished)), sleep(4000)]);
+		await frames(2);
 	};
 	const TASK = /^([ \t]*)([-*+]) \[(.)\](?:\s(.*))?$/;
 	const HARD = /^(?:#{1,6}(?:\s|$)|(?:---|\*\*\*|___)\s*$|[-*+]\s|\d+[.)]\s|>|```|~~~|\|)/;
@@ -531,10 +536,12 @@
 			case "enter": case "shiftEnter": case "rawBreak":
 				if (!inItem) return null; // Obsidian's own
 				if (come) return `Enter brought "${come}"`;
-				if (missing(gone, spent)) return `Enter lost "${gone}"`;
+				// ("01. " that comes to a line's start: Obsidian itself makes it "1. ", in any note.)
+				const zeros = /^0+(?=\d+[.)] )/.exec(before.text.slice(Math.max(before.anchor, before.head)))?.[0] ?? "";
+				if (missing(gone, spent + zeros)) return `Enter lost "${gone}"`;
 				if (empty && (did.what !== "shiftEnter" || fresh) && b.items.length !== a.items.length + 1) return `Enter made ${b.items.length - a.items.length} new items`;
 				if (empty && missing(a.out, b.out)) return `Enter changed a ticked item ("${missing(a.out, b.out)}")`;
-				if (empty && missing(a.shown, b.shown)) return `Enter made an item vanish from the list ("${missing(a.shown, b.shown)}")`;
+				if (empty && missing(missing(a.shown, b.shown), zeros)) return `Enter made an item vanish from the list ("${missing(a.shown, b.shown)}")`;
 				const further = inItem.line < before.line && before.column <= startOf(a.lines[before.line - 1]);
 				// (Enter at the start of an item's line: the empty lines above it go, the list stays one.)
 				let blanks = 0;
@@ -548,7 +555,9 @@
 				if (missing(gone, spent) && !empty) return `deleting lost "${missing(gone, spent)}", which wasn't selected`;
 				if (empty && missing(a.out, b.out)) return `deleting changed a ticked item ("${missing(a.out, b.out)}")`;
 				if (!empty && missing(a.out, b.out)) return `deleting what's selected also deleted ticked items, out of sight ("${missing(a.out, b.out)}")`;
-				if (empty && inItem && missing(missing(a.shown, b.shown), gone)) return `deleting made an item vanish from the list ("${missing(a.shown, b.shown)}")`;
+				// (Joined to a text above the list, an item leaves its ticked sub-items on their own: into the ticked section.)
+				const left = b.items.length < a.items.length ? a.items.filter(i => i.ticked && !i.hidden && i.depth > inItem?.depth).map(i => [i.text, ...i.extra].join("\n")).join("\n") : "";
+				if (empty && inItem && missing(missing(missing(a.shown, b.shown), gone), left)) return `deleting made an item vanish from the list ("${missing(a.shown, b.shown)}")`;
 				return grew("blocks", "deleting split a list") ?? (empty && inItem && did.what === "backspace" ? grew("loose", "deleting left a line without indentation") : null) ?? grew("broken", "deleting broke a checkbox");
 			case "selectDelete": case "selectType": case "selectCut":
 				if (did.what === "selectCut" && bag(did.cut) !== bag(gone)) return `Cut put "${letters(did.cut)}" in the clipboard but took "${gone}" away`;
