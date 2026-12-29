@@ -214,8 +214,8 @@ def popup_wraps():
         const path = FOLDER + '/Wraps.md'; let f = app.vault.getAbstractFileByPath(path);
         if (f) await app.vault.modify(f, text); else f = await app.vault.create(path, text);
         const p = app.plugins.plugins['full-keep-mode'];
-        await p.openNoteOnBoard(f); await wait(700);
-        const m = [...p.openNotes].pop(); const cm = m.leaf.view.editor.cm; const out = {};
+        await p.openNoteOnBoard(f); for (let i = 0; i < 100 && !p.openNotes?.size; i++) await wait(50); // (a busy computer takes its time)
+        await wait(700); const m = [...p.openNotes].pop(); const cm = m.leaf.view.editor.cm; const out = {};
         for (const word of ['Wed', 'Setup']) {
             const line = [...cm.contentDOM.querySelectorAll('.cm-line')].find(l => l.textContent.includes(word));
             const w = document.createTreeWalker(line, NodeFilter.SHOW_TEXT); let t; while ((t = w.nextNode()) && !t.textContent.includes(word));
@@ -338,6 +338,62 @@ def enter_over_selection_check():
         return { tried, wrong: wrong.slice(0, 5), line: one('- [ ] A\\n\\tQr\\n- [ ] B', 8, 12), text: one('- [ ] A\\n\\tQr\\n- [ ] B', 9, 12) };""")
     check("Enter over a selection, from everywhere to everywhere in a list: no \"- [ ]\" gets into the text, nothing else goes",
           got["tried"] > 500 and not got["wrong"] and got["line"] == "- [ ] A\n- [ ] |\n- [ ] B" and got["text"] == "- [ ] A\n- [ ] |B", got)
+
+
+def linked_notes_check():
+    """The notes an open note links to wait ready behind it: a click only has to show them."""
+    ob.js(PRELUDE + """const lines = n => Array.from({ length: n }, (_, k) => '- [ ] Item ' + k).join('\\n') + '\\n'; const put = (n, t) => app.vault.create(FOLDER + '/' + n + '.md', t);
+        for (let i = 1; i < 13; i++) await put('Linked ' + i, (i === 1 ? '---\\nkeep_color: red\\n---\\n' : '') + 'Text of linked ' + i + '\\n\\n' + lines(80));
+        await put('Links', '---\\nkeep_color: blue\\n---\\n[[Linked 1]] [[Linked 2]] [[Nowhere yet]]\\n\\n' + 'filler\\n\\n'.repeat(60) + Array.from({ length: 10 }, (_, i) => '[[Linked ' + (i + 3) + ']]').join(' ') + '\\n'); await wait(1500);""")
+    HELP = """const p = app.plugins.plugins['full-keep-mode']; const file = n => app.vault.getAbstractFileByPath(FOLDER + '/' + n + '.md'); const m = () => [...(p.openNotes ?? [])].pop();
+        const behind = () => p.popupPool.filter(e => !e.busy && !e.loading && e.leaf.containerEl.parentElement === m()?.contentEl).map(e => e.leaf.view.file.basename).sort(); const until = async (ok, ms = 9000) => { for (const end = Date.now() + ms; Date.now() < end; await wait(60)) if (ok()) return true; return false; };
+        const color = () => [...m().modalEl.classList].filter(c => c.startsWith('fkm-color-')).join(); const cm = () => m().leaf.view.editor.cm;"""
+    ready = ob.js(PRELUDE + HELP + """const before = p.popupPoolSize(); await p.openNoteOnBoard(file('Links')); const ok = await until(() => ['Linked 1', 'Linked 2'].every(n => behind().includes(n))); await until(() => behind().length >= 8, 4000);
+        const w = m().contentEl.querySelector('.fkm-waiting'); const s = getComputedStyle(w); w.querySelector('.cm-content').focus(); const made = !!app.vault.getAbstractFileByPath('Nowhere yet.md') || !!file('Nowhere yet');
+        return { ok, most: behind().length, pool: p.popupPool.length <= before, unseen: s.opacity === '0' && s.visibility === 'hidden' && w.inert && !w.contains(document.activeElement), color: color(), made };""")
+    check("the notes an open note links to get ready behind it, unseen, no more than a few; its colour stays, no note is made",
+          ready == {"ok": True, "most": 8, "pool": True, "unseen": True, "color": "fkm-color-blue", "made": False}, ready)
+    went = ob.js(PRELUDE + HELP + """cm().scrollDOM.scrollTop = 500; await wait(200); const at = Math.round(cm().scrollDOM.scrollTop); const editors = p.popupPool.length; let loads = 0; const load = p.loadInto; p.loadInto = function () { loads++; return load.apply(this, arguments); };
+        const from = m(); void app.workspace.openLinkText('Linked 1', file('Links').path, false); await new Promise(r => requestAnimationFrame(r)); const now = [m().file.basename, cm().dom.getBoundingClientRect().height > 100, cm().contentDOM.querySelectorAll('.cm-line').length > 5, cm().scrollDOM.scrollTop, color(), loads, m() === from];
+        m().close(); await new Promise(r => requestAnimationFrame(r)); const back = [m().file.basename, Math.abs(cm().scrollDOM.scrollTop - at) < 3, color(), loads]; p.loadInto = load; return { now, back };""")
+    check("a click on such a link shows the note in the next frame, from its start, without loading; back is the note as it was left",
+          went == {"now": ["Linked 1", True, True, 0, "fkm-color-red", 0, True], "back": ["Links", True, "fkm-color-blue", 0]}, went)
+    down = ob.js(PRELUDE + HELP + """cm().scrollDOM.scrollTop = 1e6; const ok = await until(() => ['Linked 3', 'Linked 9'].every(n => behind().includes(n))); return { ok, few: behind().length <= 9 };""")
+    check("scrolled to other links: their notes get ready", down == {"ok": True, "few": True}, down)
+    typing = ob.js(PRELUDE + HELP + """m().closeForGood(); await wait(600); for (const e of [...p.popupPool]) if (/^Linked/.test(e.file?.basename)) { e.leaf.detach(); p.popupPool.splice(p.popupPool.indexOf(e), 1); }
+        await p.openNoteOnBoard(file('Links')); cm().focus(); let loads = 0; const load = p.loadInto; p.loadInto = function () { loads++; return load.apply(this, arguments); };
+        for (let i = 0; i < 25; i++) { cm().contentDOM.dispatchEvent(new InputEvent('input', { bubbles: true })); await wait(120); } const during = loads; const after = await until(() => loads > 0, 5000); p.loadInto = load; await wait(300); return { during, after };""")
+    check("nothing is loaded while someone types, only after a pause", typing == {"during": 0, "after": True}, typing)
+    # A window made narrower and wider: the notes behind don't follow each step, they come back after it.
+    size = ob.js(PRELUDE + HELP + """const ready = () => ['Linked 1', 'Linked 2'].every(n => behind().includes(n)); const before = await until(ready); const root = app.workspace.rootSplit.containerEl; root.style.marginRight = '90px'; await wait(250); const during = behind().length;
+        const after = await until(ready); const w = m().contentEl.querySelector('.fkm-waiting').getBoundingClientRect(), f = m().leaf.containerEl.getBoundingClientRect(); const same = Math.abs(w.width - f.width) + Math.abs(w.height - f.height) < 1; root.style.marginRight = ''; await wait(300); return { before, during, after, same, open: m().file.basename };""")
+    check("the pop-up resized: the notes behind it wait until it's done", size == {"before": True, "during": 0, "after": True, "same": True, "open": "Links"}, size)
+    # A double click on a link: one step on, and the second click does nothing in the note that came.
+    def spot(what):
+        return ob.js(PRELUDE + HELP + f"await until(() => m() && !m().modalEl.classList.contains('is-animating')); const r = {what}.getBoundingClientRect(); return [r.left + Math.min(8, r.width / 2), r.top + r.height / 2];")
+    def click(at, count):
+        for kind in ("mousePressed", "mouseReleased"):
+            ob.call("Input.dispatchMouseEvent", type=kind, x=at[0], y=at[1], button="left", clickCount=count)
+    twice = {}
+    for gap in (0, 0.2):
+        ob.js(PRELUDE + HELP + "m().closeForGood(); await wait(500); await p.openNoteOnBoard(file('Links')); await until(() => behind().includes('Linked 2')); return 1;")
+        link = spot("m().leaf.containerEl.querySelectorAll('.cm-hmd-internal-link')[1]")
+        click(link, 1)
+        time.sleep(gap)
+        click(link if not gap else spot("m().leaf.containerEl.querySelector('input.task-list-item-checkbox')"), 2)
+        twice[f"{gap}"] = ob.js(PRELUDE + HELP + "await wait(900); return [m()?.file.basename, m()?.history.map(f => f.basename).join(), cm().state.doc.toString().includes('[x]'), m()?.boardLeaf.view.getViewType()];")
+    check("a double click on a link goes on once, ticks nothing there, and leaves the board alone",
+          all(v == ["Linked 2", "Links", False, "bases"] for v in twice.values()), twice)
+    # Back while the linked note still loads: this note stays, and nothing comes later.
+    stay = ob.js(PRELUDE + HELP + """m().close(); await until(() => m().file.basename === 'Links'); for (const e of [...p.popupPool]) if (!e.busy && e.file?.basename === 'Linked 2') { e.leaf.detach(); p.popupPool.splice(p.popupPool.indexOf(e), 1); }
+        const load = p.loadInto; p.loadInto = async function (e, f) { if (f.basename === 'Linked 2') await wait(500); return load.apply(this, arguments); }; await wait(800); void app.workspace.openLinkText('Linked 2', file('Links').path, false); await wait(100); m().close(); await wait(1200); p.loadInto = load;
+        return [m()?.file.basename, m()?.leaf.view.file.basename, m()?.history.length, m()?.modalEl.isConnected];""")
+    check("back while a linked note still loads stays on this note", stay == ["Links", "Links", 0, True], stay)
+    gone = ob.js(PRELUDE + HELP + """await until(() => behind().includes('Linked 2')); await app.vault.trash(file('Linked 2'), true); await wait(500); const open = m().file.basename; await app.fileManager.renameFile(file('Linked 1'), FOLDER + '/Linked one.md'); await wait(900);
+        void app.workspace.openLinkText('Linked one', m().file.path, false); await until(() => m().file.basename === 'Linked one'); const renamed = cm().state.doc.toString().includes('Text of linked 1'); m().closeForGood(); await wait(600);
+        const marked = document.querySelectorAll('.fkm-waiting').length; const orphans = p.popupPool.filter(e => !e.leaf.containerEl.isConnected).length;
+        for (const f of app.vault.getAbstractFileByPath(FOLDER).children.filter(f => /^Link/.test(f.name))) await app.vault.trash(f, true); await wait(1200); return { open, renamed, marked, orphans };""")
+    check("a waiting note deleted or renamed does no harm; closed, nothing stays behind", gone == {"open": "Links", "renamed": True, "marked": 0, "orphans": 0}, gone)
 
 
 def tall_board_check():
@@ -1899,7 +1955,7 @@ def main():
             followed = where()
             check("a link in a pop-up opens the linked note in the pop-up; the board stays", link is not None and followed == {"popup": "Card C", "board": "bases"}, (link, followed))
             arrows = ob.js("""const m = [...(app.plugins.plugins['full-keep-mode'].openNotes ?? [])].pop();
-                const shown = sel => { const e = m.modalEl.querySelector(sel); return !!e && getComputedStyle(e).display !== 'none'; };
+                const shown = sel => { const e = m.leaf.containerEl.querySelector(sel); return !!e && getComputedStyle(e).display !== 'none'; };
                 return { back: shown('.fkm-popup-back'), obsidian: shown('.view-header-nav-buttons') };""")
             check("…with a back arrow to the note the link was in (and no back and forward of Obsidian's)", arrows == {"back": True, "obsidian": False}, arrows)
             def escape_once():
@@ -2128,6 +2184,7 @@ def main():
             ob.js(PRELUDE + "[...document.querySelectorAll('.fkm-edit-labels-modal button')].find(b => b.textContent === 'Done').click(); await wait(300);")
             time.sleep(0.5)
             check("…and the board shows all notes again", len(card_order()) == 3, card_order())
+            linked_notes_check()
             tall_board_check()
             ob.js("window.__fkmBoard.detach();")
 

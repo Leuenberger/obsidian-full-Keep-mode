@@ -47,7 +47,7 @@ whenever you want it.
 | Drag cards to reorder, tick items on a card | ✓ |
 | Checklists: ticked items move down, sub-items, two levels | ✓ Keep's exact rules |
 | Drag items, swipe sideways to indent (phone) | ✓ |
-| Note opens over the board (full screen on phones) | ✓ and opens at once: the notes on screen and the ones you use most are ready beforehand |
+| Note opens over the board (full screen on phones) | ✓ and opens at once: the notes on screen, the ones you use most, and the ones an open note links to are ready beforehand |
 | Links | ✓ Obsidian's `[[links]]` between notes work, also in the pop-up |
 | Your notes from Keep | ✓ imported with their order, colours, labels and sub-items; links between them become Obsidian links |
 

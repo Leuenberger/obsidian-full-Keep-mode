@@ -104,7 +104,7 @@
 		return lines.join("\n");
 	}
 
-	const DO = { look: 4, scroll: 5, type: 6, tickOpen: 4, tickCard: 6, pin: 2, color: 2, outside: 4, outsideOpen: 4, switch: 3, drag: 3, search: 2, newNote: 2, tab: 1, rename: 1, newTitled: 3, propsTyping: 3,
+	const DO = { look: 4, scroll: 5, type: 6, tickOpen: 4, tickCard: 6, pin: 2, color: 2, outside: 4, outsideOpen: 4, switch: 3, drag: 3, search: 2, newNote: 2, tab: 1, rename: 1, newTitled: 3, propsTyping: 3, link: 5,
 		retitle: 2, retitleElsewhere: 2, outsideRename: 2, outsideDelete: 1, comeBack: 2 };
 	const gone = new Set(); // notes another device renamed away or deleted: they never come back here
 	// A note's text: its properties first and whole, nothing glued to a "---" ("" if not).
@@ -203,6 +203,73 @@
 				const shows = editorOf(file).state.doc.toString();
 				if (shows !== text && !await until(() => editorOf(file).state.doc.toString() === text, 2500)) return "a change from another device doesn't show in the open note";
 				return await close() ?? await saved(file, text) ?? await untouched(file);
+			}
+			case "link": {
+				// From note to note through links and back, with typing, and changes from another device,
+				// in between; the notes linked to wait behind the open one (ready or not yet).
+				const third = at(all.filter(f => f !== file && f !== other), r()) ?? file;
+				const to = f => `[[${f.basename}]]`;
+				for (const [f, links] of [[file, `${to(other)} ${to(third)}`], [other, `${to(third)} ${to(file)}`]]) await app.vault.modify(f, before.get(f.path).replace(/\n*$/, "\n\n") + `Links ${links}\n`);
+				await sleep(400);
+				const wrong = await open(file);
+				if (wrong) return wrong;
+				await sleep(at([0, 300, 1500, 3000], r()));
+				const texts = new Map();
+				const type = async f => {
+					const cm = editorOf(f);
+					cm.focus();
+					cm.dispatch({ changes: { from: cm.state.doc.length, insert: " typed" }, selection: { anchor: cm.state.doc.length + 6 }, userEvent: "input.type" });
+					texts.set(f, cm.state.doc.toString());
+				};
+				const there = async (f, how) => {
+					if (!await until(() => popup()?.file === f && popup().leaf?.view?.file === f && !popup().leaf.containerEl.hasClass("fkm-waiting"), 4000)) return `${how} shows ${popup()?.leaf?.view?.file?.path ?? "nothing"} instead of ${f.path}`;
+					await sleep(120);
+					const m = popup();
+					const shown = [...m.contentEl.querySelectorAll(":scope > .workspace-leaf")].filter(el => !el.hasClass("fkm-waiting"));
+					if (shown.length !== 1 || shown[0] !== m.leaf.containerEl) return `${how}: ${shown.length} notes on top of each other`;
+					const q = m.leaf.containerEl.getBoundingClientRect();
+					if (!m.leaf.containerEl.contains(document.elementFromPoint(q.left + q.width / 2, q.top + q.height / 2))) return `${how}: another note is in front`;
+					const color = p.frontmatterOf(f).keep_color;
+					if (["blue", "red", "yellow"].some(c => m.modalEl.hasClass(`fkm-color-${c}`) !== (c === color))) return `${how}: the pop-up has another note's colour`;
+					const text = editorOf(f).state.doc.toString();
+					if (!await until(async () => (await app.vault.read(f)) === editorOf(f).state.doc.toString(), 4000)) return `${how}: the note shows other text than its file`;
+					if (texts.has(f) && text !== texts.get(f)) return `${how}: what was typed there is gone`;
+					return window.__monkey.hangs(editorOf(f)) && `${how}: ${window.__monkey.hangs(editorOf(f))}` || null;
+				};
+				if (r() < 0.4) await type(file);
+				if (r() < 0.25) { // another device changes the linked note while it waits
+					const text = (await app.vault.read(other)) + "changed elsewhere\n";
+					await app.vault.modify(other, text);
+					texts.set(other, text);
+					await sleep(at([50, 700], r()));
+				}
+				const go = f => void app.workspace.openLinkText(f.basename, popup().file.path, false);
+				go(other);
+				if (r() < 0.2) go(other); // (a double tap)
+				let bad = await there(other, "a link");
+				if (bad) return bad;
+				if (r() < 0.5) await type(other);
+				if (third !== file && r() < 0.5) {
+					go(third);
+					bad = await there(third, "a second link");
+					if (bad) return bad;
+					popup().close();
+					bad = await there(other, "back from the second link");
+					if (bad) return bad;
+				}
+				if (r() < 0.8) {
+					popup().close();
+					bad = await there(file, "back");
+					if (bad) return bad;
+				} else popup().closeForGood();
+				bad = await close();
+				if (bad) return bad;
+				for (const [f, text] of texts) if (await saved(f, text)) return "what was typed before following a link isn't in its file";
+				if (document.querySelector(".fkm-popup-holder .fkm-waiting")) return "a note stays marked as waiting behind another";
+				// (Without the links again: a note renamed later on would rightly change the ones that link to it.)
+				for (const f of new Set([file, other, third])) await app.vault.modify(f, before.get(f.path));
+				await sleep(600);
+				return await untouched();
 			}
 			case "switch": {
 				const wrong = await open(file) ?? await close();

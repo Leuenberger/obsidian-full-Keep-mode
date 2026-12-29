@@ -4,6 +4,12 @@
 (() => {
 	const plugin = () => app.plugins.plugins["full-keep-mode"];
 	const sleep = ms => new Promise(r => setTimeout(r, ms));
+	// Once everything is drawn: a moment, and in it real frames (items glide to their places; on
+	// a busy computer no frame comes for a while, and they'd be met halfway).
+	const allDrawn = async () => {
+		await sleep(350);
+		for (let k = 0; k < 12; k++) await Promise.race([new Promise(r => requestAnimationFrame(r)), sleep(1500)]);
+	};
 	const TASK = /^([ \t]*)([-*+]) \[(.)\](?:\s(.*))?$/;
 	const HARD = /^(?:#{1,6}(?:\s|$)|(?:---|\*\*\*|___)\s*$|[-*+]\s|\d+[.)]\s|>|```|~~~|\|)/;
 	const blank = t => !t.trim();
@@ -619,7 +625,7 @@
 			if (look) {
 				cm = cmOf();
 				let wrong = known(looks(cm, ep.settings));
-				if (wrong) { await sleep(350); wrong = known(looks(cmOf(), ep.settings)); } // (once everything is drawn)
+				if (wrong) { await allDrawn(); wrong = known(looks(cmOf(), ep.settings)); } // (once everything is drawn)
 				if (wrong) return fail(wrong, action, before, after, did);
 			}
 		}

@@ -286,15 +286,18 @@ def keyboard():
     js(PRE + """document.body.style.setProperty('--safe-area-inset-bottom', '34px'); await wait(500); return 1;""")
     js(CM + """cm.dispatch({ changes: { from: cm.state.doc.length, insert: Array.from({ length: 30 }, (_, i) => '- [ ] More ' + i).join('\\n') } }); await wait(400);
         cm.scrollDOM.scrollTop = 0; await wait(200); cm.focus(); cm.dispatch({ selection: { anchor: cm.state.doc.toString().indexOf('More 12') + 7 } }); await wait(200); return 1;""")
-    seen = PRE + """const m = [...document.querySelectorAll('.fkm-note-modal')].find(m => m.isShown()); const of = s => m.querySelector(s).getBoundingClientRect();
+    seen = PRE + """const m = [...document.querySelectorAll('.fkm-note-modal')].find(m => m.isShown()); const of = s => [...m.querySelectorAll(s)].find(e => !e.closest('.fkm-waiting')).getBoundingClientRect();
         const see = () => { const b = of('.fkm-bottom-bar'), first = of('.fkm-bottom-button'); return { bar: Math.round(b.top), buttons: Math.round(first.bottom), text: Math.round(of('.cm-scroller').bottom), note: Math.round(m.getBoundingClientRect().bottom) }; };
         const keyboard = async (height, during) => { document.body.addClass('keyboard-animating'); document.documentElement.style.setProperty('--keyboard-height', height + 'px');
             const path = []; const t0 = performance.now(); while (performance.now() - t0 < 420) { await new Promise(r => requestAnimationFrame(r)); path.push(see().bar); }
             document.body.removeClass('keyboard-animating'); await wait(250); return path; };
         """
-    got = js(seen + """const out = { closed: see() }; out.up = await keyboard(336); out.open = see();
-        const cur = m.querySelector('.fkm-current').getBoundingClientRect(); out.cursor = [Math.round(cur.top), Math.round(cur.bottom)]; out.down = await keyboard(0); out.again = see();
-        document.body.style.removeProperty('--safe-area-inset-bottom'); document.documentElement.style.removeProperty('--keyboard-height'); return out;""")
+    for _ in range(3):  # (a busy computer that draws hardly any frames says nothing about jumps)
+        got = js(seen + """const out = { closed: see() }; out.up = await keyboard(336); out.open = see();
+        const cur = m.querySelector('.fkm-current').getBoundingClientRect(); out.cursor = [Math.round(cur.top), Math.round(cur.bottom)]; out.down = await keyboard(0); out.again = see(); return out;""")
+        if min(len(got["up"]), len(got["down"])) >= 12:
+            break
+    js("document.body.style.removeProperty('--safe-area-inset-bottom'); document.documentElement.style.removeProperty('--keyboard-height'); return 1;")
     closed, opened = got["closed"], got["open"]
     lt.check("the bottom bar's buttons stand above the phone's own bar, the note's colour reaches the edge", closed["note"] == 844 and closed["buttons"] <= 844 - 34, closed)
     lt.check("with the keyboard: the bar right above it, the text ends at the bar, the note's colour goes on behind the keyboard",
@@ -318,7 +321,7 @@ def native_buttons():
     for android in (False, True):
         js(f"document.body.toggleClass('is-android', {json.dumps(android)}); return 1;")
         got = js("""const m = [...document.querySelectorAll('.fkm-note-modal')].find(m => m.isShown()); const back = m.querySelector('.fkm-back-button').getBoundingClientRect();
-            return [...m.querySelectorAll('.fkm-pin-button, .fkm-reminder-button, .fkm-archive-button')].map(b => { const r = b.getBoundingClientRect(); const x = r.left + r.width / 2, y = r.top + r.height / 2;
+            return [...m.querySelectorAll('.fkm-pin-button, .fkm-reminder-button, .fkm-archive-button')].filter(b => !b.closest('.fkm-waiting')).map(b => { const r = b.getBoundingClientRect(); const x = r.left + r.width / 2, y = r.top + r.height / 2;
                 return [getComputedStyle(b).visibility, b.contains(document.elementFromPoint(x, y)), Math.abs(y - back.top - back.height / 2) < 6]; });""")
         lt.check(f"{'Android' if android else 'iPhone'}: pin, reminder and archive are there in the pop-up, and can be tapped",
                  got == [["visible", True, True]] * 3, got)
@@ -570,6 +573,20 @@ def main():
         js(PRE + "document.querySelector('.fkm-note-modal .fkm-back-button')?.click(); await wait(1000); return 1;")
         back = js(PRE + "const m = [...(app.plugins.plugins['full-keep-mode'].openNotes ?? [])].pop(); return m ? m.leaf.view.file.basename : null;")
         lt.check("…and the back arrow returns to the note with the link", back == "Phone", back)
+        # The same while typing, tapped twice: once on, the second tap does
+        # nothing; what was typed before is saved.
+        js(CM + "cm.focus(); const at = cm.state.doc.toString().indexOf(' here') + 5; cm.dispatch({ changes: { from: at, insert: ' typed' }, selection: { anchor: at + 6 }, userEvent: 'input.type' }); document.body.style.setProperty('--fkm-lift', '250px'); await wait(2600); return 1;")
+        lk = js(CM + """const el = [...cm.contentDOM.querySelectorAll('.cm-hmd-internal-link, .internal-link')].find(e => e.textContent.includes('Linked'));
+            const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 };""")
+        for _ in range(2):
+            ob.call("Input.dispatchTouchEvent", type="touchStart", touchPoints=[lk])
+            ob.call("Input.dispatchTouchEvent", type="touchEnd", touchPoints=[])
+        time.sleep(1)
+        on = js(PRE + """const m = [...app.plugins.plugins['full-keep-mode'].openNotes].pop(); const { cm } = m.leaf.view.editor; document.body.style.removeProperty('--fkm-lift'); return [m.leaf.view.file.basename, m.history.map(f => f.basename).join(), cm.state.doc.toString().includes('[x]'),
+            (await app.vault.read(m.history[0])).includes('here typed'), [...m.contentEl.children].filter(l => l.hasClass('workspace-leaf') && !l.hasClass('fkm-waiting')).length];""")
+        lt.check("a link tapped twice while typing goes on once, ticks nothing there, and what was typed is saved",
+                 on == ["Linked", "Phone", False, True, 1], on)
+        js(PRE + "document.querySelector('.fkm-note-modal .fkm-back-button')?.click(); await wait(600); return 1;")
         reset()
 
         # Ticking with the keyboard up: the cursor stays in its item, at the same place in its

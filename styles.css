@@ -1204,6 +1204,21 @@ body.is-phone:not(.fkm-ios) .fkm-board {
 	flex-direction: column;
 }
 
+/* Notes the open one links to, laid out behind it (see keepBehind): never seen. */
+.fkm-note-modal .modal-content {
+	position: relative;
+	isolation: isolate;
+}
+
+.fkm-note-modal .modal-content > .workspace-leaf.fkm-waiting {
+	position: absolute;
+	inset: 0;
+	z-index: -1;
+	opacity: 0;
+	visibility: hidden;
+	pointer-events: none;
+}
+
 .fkm-note-modal .workspace-leaf-content {
 	flex: 1;
 	min-height: 0;
@@ -1231,7 +1246,7 @@ body.is-phone:not(.fkm-ios) .fkm-board {
 
 /* With the keyboard open the note's text ends above it - once it has come up: while it moves,
    the text behind it stays. */
-body.is-phone:not(.keyboard-animating) .fkm-note-modal .view-content {
+body.is-phone:not(.keyboard-animating) .fkm-note-modal .workspace-leaf:not(.fkm-waiting) .view-content {
 	margin-bottom: var(--fkm-lift);
 }
 

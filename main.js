@@ -90,6 +90,7 @@ const USES_KEY = "full-keep-mode-uses";
 const USES_HALF = 14 * 24 * 60 * 60 * 1000; // ms after which a visit counts half
 const USES_KEPT = 100; // notes
 const MOST_USED_READY = 4; // so many of the notes used most are ready to open
+const LINKED_READY = { phone: 4, computer: 8 }; // so many notes the open one links to
 const LABELS_VIEW = "full-keep-mode-labels";
 const COLORS = [
 	{ id: null, name: "Default" },
@@ -3078,8 +3079,13 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		const openLinkText = workspace.openLinkText;
 		const plugin = this;
 		const openInPopup = function (linktext, sourcePath, newLeaf, state) {
-			const popup = [...(plugin.openNotes ?? [])].find(m => m.leaf?.view?.file?.path === sourcePath
-				&& !m.containerEl.hasClass("fkm-hidden") && m.containerEl.isConnected);
+			const popups = [...(plugin.openNotes ?? [])].filter(m => !m.containerEl.hasClass("fkm-hidden") && m.containerEl.isConnected);
+			// The second click of a double click: the pop-up is on its way already - or there, so that
+			// this note isn't the one it shows any more, and the link would open in the tab behind it.
+			const again = ({ followed: f }) => f && f.linktext === linktext && f.sourcePath === sourcePath && Date.now() - f.at < 700;
+			if (!newLeaf && popups.some(again)) return Promise.resolve();
+			const popup = popups.find(m => m.leaf?.view?.file?.path === sourcePath);
+			if (popup && !newLeaf) popup.followed = { linktext, sourcePath, at: Date.now() };
 			// A link to a note Obsidian can't find by its link (see noteForLink): that note, not a
 			// new empty one.
 			const meant = plugin.noteForLink(linktext, sourcePath);
@@ -3134,7 +3140,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		}));
 		// The last touch, click, key or scroll (notes are preloaded only in the pauses).
 		const input = () => { this.lastInput = Date.now(); };
-		for (const type of ["pointerdown", "touchstart", "keydown", "wheel", "scroll"]) {
+		for (const type of ["pointerdown", "touchstart", "keydown", "input", "wheel", "scroll"]) {
 			this.registerDomEvent(document, type, input, { capture: true, passive: true });
 		}
 		this.app.workspace.onLayoutReady(() => {
@@ -3158,7 +3164,10 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		obsidian.addIcon(PINNED_ICON, pinIcon(PIN_SHAPE));
 
 		// Keep the top-bar icons in step when a note is changed elsewhere (e.g. on the board).
-		this.registerEvent(this.app.metadataCache.on("changed", file => this.renderButtons(file)));
+		this.registerEvent(this.app.metadataCache.on("changed", file => {
+			this.renderButtons(file);
+			if ([...(this.openNotes ?? [])].some(m => m.file === file)) this.preloadSoon(); // (maybe a new link)
+		}));
 		this.registerEvent(this.app.workspace.on("file-open", () => {
 			this.renderButtons();
 			// Obsidian is still setting up the opened note: once more when it's done.
@@ -3536,7 +3545,8 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 		const value = this.settings.colorButton && view.file ? this.frontmatterOf(view.file)[COLOR_PROPERTY] : null;
 		const color = COLORS.some(c => c.id && c.id === value) ? value : null;
 		// On the note's own view, not its tab: the tab's next view (the board) had the colour too.
-		const targets = [view.containerEl, view.containerEl.closest(".modal")].filter(Boolean);
+		// (And its pop-up, if it's the one shown there, not one waiting behind it.)
+		const targets = [view.containerEl, view.containerEl.closest(".fkm-waiting") ? null : view.containerEl.closest(".modal")].filter(Boolean);
 		for (const el of targets) {
 			for (const c of COLORS) if (c.id) el.removeClass(`fkm-color-${c.id}`);
 			el.toggleClass("fkm-note-colored", !!color);
@@ -5450,7 +5460,8 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	// notes whose cards are on screen are loaded beforehand, out of sight, one by one while
 	// the board sits idle; a tapped card's note then only has to be shown. A loaded editor
 	// follows changes to its note like any open note (and loading writes nothing).
-	// After them the few notes used most, wherever their cards are.
+	// After them the few notes used most, wherever their cards are. While a note is open: the
+	// notes it links to, in the editors that were used longest ago (never more editors for it).
 
 	popupPoolSize() {
 		return (obsidian.Platform.isPhone ? 8 : 12) + MOST_USED_READY;
@@ -5499,6 +5510,7 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 
 	async loadInto(entry, file) {
 		entry.file = file;
+		entry.read = false;
 		const loading = entry.leaf.openFile(file, { state: { mode: "source" } });
 		entry.loading = loading;
 		try {
@@ -5513,10 +5525,13 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	parkPopupLeaf(leaf) {
 		if (!this.popupHolder) this.popupHolder = document.body.createDiv({ cls: "fkm-popup-holder" });
 		if (leaf.containerEl.parentElement !== this.popupHolder) this.popupHolder.appendChild(leaf.containerEl);
+		leaf.containerEl.removeClass("fkm-waiting");
+		leaf.containerEl.inert = false;
 	}
 
-	// Back from a closed pop-up: saved right away, and kept ready for the next time.
-	returnPopupLeaf(leaf) {
+	// Back from a closed pop-up: saved right away, and kept ready for the next time. (`popup`: it's
+	// still open, with another note in front now.)
+	returnPopupLeaf(leaf, popup = null) {
 		if (leaf.containerEl.contains(document.activeElement)) document.activeElement.blur();
 		const entry = this.popupPool?.find(e => e.leaf === leaf);
 		if (!entry) {
@@ -5524,8 +5539,10 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 			return;
 		}
 		void leaf.view?.save?.();
-		this.parkPopupLeaf(leaf);
+		if (popup) popup.keepBehind(leaf);
+		else this.parkPopupLeaf(leaf);
 		entry.busy = false;
+		entry.read = true;
 		entry.file = leaf.view?.file ?? null; // links may have led to another note
 		entry.used = Date.now();
 		this.trimPopupPool();
@@ -5550,20 +5567,38 @@ module.exports = class FullKeepModePlugin extends obsidian.Plugin {
 	}
 
 	async preloadStep() {
-		if (!this._loaded || this.preloading || this.importing || this.openNotes?.size) return;
-		const board = [...this.boards].find(b => b.boardEl.isShown());
-		if (!board) return;
-		if (Date.now() - (this.lastInput ?? 0) < 450) {
+		if (!this._loaded || this.preloading || this.importing) return;
+		const note = [...(this.openNotes ?? [])].find(m => m.containerEl.isConnected && !m.containerEl.hasClass("fkm-hidden"));
+		const board = this.openNotes?.size ? null : [...this.boards].find(b => b.boardEl.isShown());
+		if (!note && !board) return;
+		// (With the cursor in the note, a longer pause: nothing may hold up the typing.)
+		if (Date.now() - (this.lastInput ?? 0) < (note?.leaf?.view?.editor?.cm?.hasFocus ? 1500 : 450)) {
 			this.preloadSoon();
 			return;
 		}
-		const files = this.notesToLoad(board);
+		const files = note ? note.linkedNotes().slice(0, obsidian.Platform.isPhone ? LINKED_READY.phone : LINKED_READY.computer) : this.notesToLoad(board);
 		const pool = (this.popupPool ??= []);
-		const next = files.find(f => !pool.some(e => e.file === f && e.leaf.view?.file === f || e.loading && e.file === f));
+		// What a linked note doesn't take the place of: the notes on the way back, and the ones used most.
+		const stay = note ? [...note.history.slice(-2), ...this.mostUsed(MOST_USED_READY, file => pool.some(e => e.file === file))] : [];
+		const has = (entry, file) => entry.file === file && !entry.loading && entry.leaf.view?.file === file;
+		if (note) {
+			// The ones that are loaded are laid out behind the note, one at a time; the ones it no longer
+			// links to go.
+			const behind = pool.filter(e => !e.busy && e.leaf.containerEl.parentElement === note.contentEl);
+			for (const e of behind) if (!e.loading && !files.includes(e.file) && !stay.includes(e.file)) this.parkPopupLeaf(e.leaf);
+			const ready = pool.find(e => !e.busy && !behind.includes(e) && files.some(f => has(e, f)));
+			if (ready) {
+				note.keepBehind(ready.leaf, true);
+				this.preloadSoon(obsidian.Platform.isPhone ? 150 : 50);
+				return;
+			}
+		}
+		const next = files.find(f => !pool.some(e => has(e, f) || e.loading && e.file === f));
 		if (!next) return;
 		const room = Math.max(this.popupPoolSize() - MOST_USED_READY, files.length);
-		const entry = pool.length < room ? this.newPopupEntry()
-			: pool.filter(e => !e.busy && !e.loading && !files.includes(e.file)).sort((a, b) => a.used - b.used)[0];
+		let entry = pool.length < room ? this.newPopupEntry()
+			: pool.filter(e => !e.busy && !e.loading && !files.includes(e.file) && !stay.includes(e.file)).sort((a, b) => a.used - b.used)[0];
+		if (!entry && pool.length < this.popupPoolSize()) entry = this.newPopupEntry();
 		if (!entry) return;
 		this.preloading = true;
 		try {
@@ -5622,11 +5657,7 @@ class NoteModal extends obsidian.Modal {
 			console.error("[Full Keep Mode] Couldn't open the note:", err);
 		}
 		super.open();
-		// Shown now (its editor waited out of sight, where nothing is measured): measured for
-		// what's drawn, at once and once the pop-up has come in (see hangMeasure) - unmeasured,
-		// the wrapped lines of the first items went to the edge.
-		const cm = this.leaf?.view?.editor?.cm;
-		if (cm) for (const ms of [0, 350]) window.setTimeout(() => { if (cm.dom.isConnected) cm.dispatch({ effects: refreshEffect.of(null) }); }, ms);
+		this.measureNote();
 		if (this.isNew) {
 			// Ready to type, like Keep: the cursor in the note's text (or its first item) -
 			// after the pop-up has finished opening (it focuses itself as it opens).
@@ -5637,6 +5668,14 @@ class NoteModal extends obsidian.Modal {
 				cm.dispatch({ selection: { anchor: cm.state.doc.length } });
 			}, 0);
 		}
+	}
+
+	// Shown now (its editor waited out of sight, where nothing is measured): measured for
+	// what's drawn, at once and once the pop-up has come in (see hangMeasure) - unmeasured,
+	// the wrapped lines of the first items went to the edge.
+	measureNote(leaf = this.leaf) {
+		const cm = leaf?.view?.editor?.cm;
+		if (cm) for (const ms of [0, 350]) window.setTimeout(() => { if (cm.dom.isConnected) cm.dispatch({ effects: refreshEffect.of(null) }); }, ms);
 	}
 
 	async onOpen() {
@@ -5653,10 +5692,14 @@ class NoteModal extends obsidian.Modal {
 			this.cursorAboveKeyboard();
 		} else if (this.boardLeaf) this.fitToBoard();
 		if (this.leaf?.view?.file) {
-			content.appendChild(this.leaf.containerEl);
+			this.reveal(this.leaf);
 			this.plugin.renderButtons(this.file); // title, colour, labels: right away
 			this.renderBack();
 			this.searchKeys();
+			// The notes it links to are loaded once it's left alone (after a scroll: other links are on screen).
+			this.plugin.preloadSoon();
+			this.contentEl.addEventListener("scroll", () => this.plugin.preloadSoon(), { capture: true, passive: true });
+			this.oneClickPerLink();
 		} else {
 			content.createEl("p", { text: "Couldn't open the editor." });
 		}
@@ -5667,20 +5710,131 @@ class NoteModal extends obsidian.Modal {
 	// open it in the tab behind the pop-up - the board's). Back returns to this note.
 	async openNote(file) {
 		if (this.isNew) await this.discardIfUntouched();
-		this.history.push(this.file);
-		await this.leaf.openFile(file, { state: { mode: "source" } });
-		forgetHistory(this.leaf);
+		const from = this.file;
+		if (file !== from && !await this.turnTo(file, true)) return;
+		this.history.push(from);
+		this.arrived = Date.now(); // (see oneClickPerLink)
 		this.showFile(this.leaf.view?.file);
 		this.plugin.countUse(this.file);
 	}
 
 	async openLink(linktext, sourcePath, state) {
 		if (this.isNew) await this.discardIfUntouched();
-		this.history.push(this.file);
-		await this.leaf.openLinkText(linktext, sourcePath, state);
-		forgetHistory(this.leaf);
-		this.showFile(this.leaf.view?.file);
+		const from = this.file;
+		const target = this.app.metadataCache.getFirstLinkpathDest(obsidian.getLinkpath(linktext), sourcePath);
+		const note = target instanceof obsidian.TFile && target.extension === "md" && target !== from;
+		if (note && !await this.turnTo(target, true)) return;
+		this.history.push(from);
+		this.arrived = Date.now();
+		if (note) this.showFile(target);
+		// (To a heading or block; or in this same editor: a place in this note, a picture, a note that's
+		// only made now.)
+		const { leaf } = this;
+		if (!note || obsidian.parseLinktext(linktext).subpath) await leaf.openLinkText(linktext, sourcePath, state);
+		forgetHistory(leaf);
+		if (this.leaf !== leaf) return; // (gone on, back or closed in the meantime)
+		if (!note) this.showFile(leaf.view?.file);
 		this.plugin.countUse(this.file);
+	}
+
+	// Another note's own editor takes this one's place: loaded and laid out beforehand (see
+	// linkedNotes) it only has to be shown. This one waits as it was left, for the way back.
+	// False: gone on elsewhere, or closed, while it was loading.
+	async turnTo(file, fromStart = false) {
+		const turn = (this.turn = (this.turn ?? 0) + 1);
+		const { plugin } = this;
+		this.goingOn = fromStart; // (loading: back stays on this note, see close)
+		const leaf = await plugin.takePopupLeaf(file);
+		if (turn === this.turn) this.goingOn = false;
+		if (turn !== this.turn || !this.leaf) {
+			plugin.returnPopupLeaf(leaf);
+			return false;
+		}
+		const before = this.leaf;
+		const typing = !!before.view?.editor?.cm?.hasFocus;
+		const focused = before.containerEl.contains(document.activeElement);
+		const waited = leaf.containerEl.parentElement === this.contentEl;
+		const cm = leaf.view?.editor?.cm;
+		this.leaf = leaf;
+		this.reveal(leaf);
+		// (From one to the other at once: a phone's keyboard stays.)
+		if (typing) cm?.focus();
+		else if (focused) {
+			// (A button of the note's, as when a pop-up opens: the first one that can have it.)
+			[...leaf.containerEl.querySelectorAll("button")].find(el => {
+				el.focus({ preventScroll: true });
+				return document.activeElement === el;
+			});
+		}
+		plugin.returnPopupLeaf(before, this);
+		if (cm && fromStart && plugin.popupPool.find(e => e.leaf === leaf)?.read) { // (read before, maybe further down)
+			cm.dispatch({ selection: { anchor: bodyStart(cm.state.doc) } });
+			cm.scrollDOM.scrollTop = 0;
+		}
+		if (!waited) this.measureNote();
+		if (obsidian.Platform.isPhone) this.cursorAboveKeyboard();
+		return true;
+	}
+
+	// The second click (or tap) of a double click on a link was meant for the link, not for
+	// whatever the linked note has there: a box to tick, an item's x, another link.
+	oneClickPerLink() {
+		let late = 0;
+		const swallow = event => {
+			const now = Date.now();
+			if (event.type === "pointerdown") late = now - (this.arrived ?? 0) < 400 ? now : 0;
+			if (now - late > 1000 || !event.isTrusted) return;
+			// (A finger that starts to scroll still scrolls.)
+			if (event.cancelable && !["pointerdown", "touchstart"].includes(event.type)) event.preventDefault();
+			event.stopPropagation();
+		};
+		for (const type of ["pointerdown", "touchstart", "touchend", "mousedown", "click", "dblclick"]) {
+			this.contentEl.addEventListener(type, swallow, { capture: true, passive: type === "touchstart" });
+		}
+	}
+
+	// A note behind the one that's shown: laid out like it, so that it can be there at once, but
+	// not to be seen, tapped or typed in.
+	keepBehind(leaf, measure = false) {
+		const el = leaf.containerEl;
+		el.addClass("fkm-waiting");
+		el.inert = true;
+		if (el.parentElement !== this.contentEl) this.contentEl.appendChild(el);
+		if (measure) this.measureNote(leaf);
+	}
+
+	parkWaiting() {
+		for (const { leaf } of this.plugin.popupPool ?? []) {
+			if (leaf !== this.leaf && leaf.containerEl.parentElement === this.contentEl) this.plugin.parkPopupLeaf(leaf);
+		}
+	}
+
+	reveal(leaf) {
+		const el = leaf.containerEl;
+		el.removeClass("fkm-waiting");
+		el.inert = false;
+		if (el.parentElement !== this.contentEl) this.contentEl.appendChild(el);
+	}
+
+	// The notes this one links to: the ones whose links are on screen, then the others.
+	linkedNotes() {
+		const { metadataCache } = this.app;
+		const cache = metadataCache.getFileCache(this.file);
+		if (!this.links || this.links.cache !== cache) {
+			const to = (cache?.links ?? []).map(({ link, position }) => ({
+				at: position.start.offset,
+				file: metadataCache.getFirstLinkpathDest(obsidian.getLinkpath(link), this.file.path) ?? this.plugin.noteForLink(link, this.file.path),
+			}));
+			this.links = { cache, to: to.filter(({ file }) => file instanceof obsidian.TFile && file.extension === "md") };
+		}
+		const cm = this.leaf?.view?.editor?.cm;
+		if (!cm || !this.links.to.length) return [];
+		const { scrollTop, clientHeight } = cm.scrollDOM;
+		const from = cm.lineBlockAtHeight(scrollTop).from;
+		const to = cm.lineBlockAtHeight(scrollTop + clientHeight).to;
+		const seen = ({ at }) => at >= from && at <= to;
+		return [...new Set([...this.links.to.filter(seen), ...this.links.to].map(({ file }) => file))]
+			.filter(file => file !== this.file && this.app.vault.getAbstractFileByPath(file.path) === file);
 	}
 
 	showFile(file) {
@@ -5690,6 +5844,7 @@ class NoteModal extends obsidian.Modal {
 		this.modalEl.removeClass("fkm-new-note-modal");
 		this.plugin.renderButtons(file);
 		this.renderBack();
+		this.plugin.preloadSoon(); // (the notes it links to)
 	}
 
 	// Ctrl/Cmd+F (or whatever keys "Search current file" and "Search and replace in current
@@ -5737,12 +5892,21 @@ class NoteModal extends obsidian.Modal {
 
 	// Back from a linked note; with none to go back to, the pop-up closes.
 	close() {
+		this.followed = null; // (the same link can be followed again at once)
+		if (this.goingOn && !this.closingForGood) { // (the linked note isn't there yet)
+			this.goingOn = false;
+			this.turn++;
+			return;
+		}
 		if (this.history?.length && !this.closingForGood) {
 			const previous = this.history.pop();
 			if (previous instanceof obsidian.TFile && this.app.vault.getAbstractFileByPath(previous.path)) {
-				void this.leaf.openFile(previous, { state: { mode: "source" } }).then(() => {
-					forgetHistory(this.leaf);
+				if (previous === this.file) { // (a link to a place in the same note)
 					this.showFile(previous);
+					return;
+				}
+				void this.turnTo(previous).then(there => {
+					if (there) this.showFile(previous);
 				});
 				return;
 			}
@@ -5769,6 +5933,7 @@ class NoteModal extends obsidian.Modal {
 	// cursor, if it's now below, comes into sight.
 	cursorAboveKeyboard() {
 		const cm = this.leaf?.view?.editor?.cm;
+		this.resizeObserver?.disconnect(); // (of the note before)
 		if (!cm) return;
 		let height = 0;
 		this.resizeObserver = new ResizeObserver(() => {
@@ -5824,6 +5989,13 @@ class NoteModal extends obsidian.Modal {
 		const fit = () => {
 			const r = board.containerEl.getBoundingClientRect();
 			if (!r.width) return; // its tab is in the background
+			// (The notes behind it don't follow each step of a resize; they're laid out again after it.)
+			if (this.width && this.width !== r.width) {
+				this.plugin.lastInput = Date.now();
+				this.parkWaiting();
+				this.plugin.preloadSoon();
+			}
+			this.width = r.width;
 			Object.assign(container.style, { top: `${r.top}px`, left: `${r.left}px`, width: `${r.width}px`, height: `${r.height}px` });
 		};
 		fit();
@@ -5860,6 +6032,7 @@ class NoteModal extends obsidian.Modal {
 		this.leaf?.view?.containerEl.querySelector(".fkm-popup-back")?.removeClass("is-shown");
 		if (this.leaf) this.plugin.returnPopupLeaf(this.leaf);
 		this.leaf = null;
+		this.parkWaiting();
 		this.contentEl.empty();
 		if (this.isNew) await this.discardIfUntouched();
 		this.plugin.boards.forEach(board => board.renderIfStale());
